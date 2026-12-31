@@ -1,12 +1,13 @@
+import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { isAbsolute, posix, resolve, sep } from 'node:path';
-import { parseDocument } from 'yaml';
+import { parseDocument, visit } from 'yaml';
 import { Links } from './links.js';
 import { describesModels, diffDbt, isProjectFile, isYaml, parseYaml } from './dbt.js';
 import { Git, UserError } from './git.js';
 import { diffSchemas, idsOf } from './json-schema.js';
 import { change, CLASS_ORDER, summarize } from './types.js';
-import { globToRegExp, inSkippedDir, own } from './util.js';
+import { addressOf, fileUrl, globToRegExp, inSkippedDir, isUrl, own, readings, roughUrl } from './util.js';
 const MAX_JSON = 20 * 1024 * 1024;
 export function parseJson(text) {
     try {
@@ -30,6 +31,20 @@ function inexactNumbers(text) {
     }
     return out;
 }
+/** The same in YAML, where only the parser can tell a number from a part of a text. */
+function inexactScalars(doc) {
+    const out = [];
+    visit(doc, {
+        Scalar: (_, { value, source }) => {
+            if (typeof value !== 'number')
+                return;
+            const text = source ?? String(value);
+            if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)) || inexactNumbers(text).length > 0)
+                out.push(text);
+        },
+    });
+    return out;
+}
 /** The target of a `$ref`: JSON, or YAML when the file name says so. */
 function parseTarget(text, path) {
     const json = parseJson(text);
@@ -39,20 +54,42 @@ function parseTarget(text, path) {
         const doc = parseDocument(text, { merge: true, prettyErrors: false });
         if (doc.errors.length > 0)
             return { ok: false, reason: 'not valid YAML' };
-        return { ok: true, value: doc.toJS({ maxAliasCount: 100 }), bigNumbers: inexactNumbers(text) };
+        return { ok: true, value: doc.toJS({ maxAliasCount: 100 }), bigNumbers: inexactScalars(doc) };
     }
     catch {
         return { ok: false, reason: 'not valid YAML' };
     }
 }
+/**
+ * Can some key in this JSON or YAML be `$id` or `id`? It only saves the time to parse a file, and the parser decides. A key
+ * has its letters in the text next to each other and as a word of their own, wherever that is, or there is a backslash.
+ */
+export const mayHaveId = (text) => /\bid\b|\\/.test(text);
+/** Files in a folder that the tool skips count only when there is no other. */
+function shown(paths) {
+    const first = paths.filter((p) => !inSkippedDir(p));
+    return first.length > 0 ? first : paths;
+}
 /** Reads `$ref` targets of one revision, and remembers the numbers in them that need an exact comparison. */
-class Targets {
+export class Targets {
     read;
     list;
     mark;
     parsed = new Map();
     ids;
+    /** For a name that no file is known by: the files that have it somewhere else. */
+    hidden = new Map();
+    /** By roughUrl: the files that have it, as a name or as their path. */
+    rough = new Map();
+    /** The same for a relative `$id` of a whole file, as it is written. */
+    written = new Map();
+    /** By name: the files that have it for a reader who takes a relative `$id` at the top of a file for the whole name. */
+    wholes = new Map();
+    /** Files with more names than the tool looks at. */
+    crowded = [];
     used = new Set();
+    /** What `content` answers. */
+    all;
     /**
      * `read` returns the text of a file, `list` the files that may have an `$id`, and `mark` something that changes
      * with a target that `read` cannot return, such as a submodule.
@@ -76,28 +113,57 @@ class Targets {
         this.used.add(path);
         return p.value;
     };
-    claims(uri) {
-        if (!this.ids) {
-            this.ids = new Map();
-            for (const path of this.list()) {
-                if (!/\bid["']?\s*:/.test(this.read(path) ?? ''))
-                    continue;
-                const p = this.get(path);
-                if (p?.ok)
-                    for (const id of new Set(idsOf(p.value, path)))
-                        this.ids.set(id, [...(this.ids.get(id) ?? []), path]);
-            }
+    index() {
+        if (this.ids)
+            return this.ids;
+        this.ids = new Map();
+        const put = (into, names, path) => {
+            for (const name of new Set(names))
+                into.set(name, [...(into.get(name) ?? []), path]);
+        };
+        for (const path of this.list()) {
+            put(this.rough, [roughUrl(fileUrl(path))], path);
+            if (!mayHaveId(this.read(path) ?? ''))
+                continue;
+            const p = this.get(path);
+            if (!p?.ok)
+                continue;
+            const { ids, hidden, top, whole, crowded } = idsOf(p.value, path);
+            put(this.ids, ids, path);
+            put(this.hidden, hidden, path);
+            put(this.rough, [...ids, ...hidden].map(roughUrl), path);
+            put(this.written, top.flatMap((id) => readings(addressOf(id)).map(roughUrl)), path);
+            put(this.wholes, whole.filter((id) => id !== fileUrl(path)), path);
+            if (crowded)
+                this.crowded.push(path);
         }
-        const all = this.ids.get(uri) ?? [];
-        const first = all.filter((p) => !inSkippedDir(p));
-        return first.length > 0 ? first : all;
+        return this.ids;
     }
+    claims = (uri) => shown(this.index().get(uri) ?? this.hidden.get(uri) ?? []);
+    tucked = (uri) => {
+        const claims = this.claims(uri);
+        return shown(this.hidden.get(uri) ?? []).filter((path) => !claims.includes(path));
+    };
     contents(paths) {
         return [...new Set(paths.map((p) => this.read(p) ?? ''))].sort();
     }
     find = (uri) => {
         const paths = this.claims(uri);
         return this.contents(paths).length === 1 ? paths[0] : undefined;
+    };
+    whole = (uri) => {
+        this.index();
+        return shown(this.wholes.get(uri) ?? []);
+    };
+    copies = (uri) => {
+        const paths = this.claims(uri);
+        return this.contents(paths).length === 1 ? paths : [];
+    };
+    maybe = (ref, uri, path) => {
+        this.index();
+        const rough = [uri, ...(path === undefined ? [] : [fileUrl(path)])].flatMap((u) => this.rough.get(roughUrl(u)) ?? []);
+        const written = isUrl(ref) ? [] : readings(addressOf(ref)).flatMap((u) => this.written.get(roughUrl(u)) ?? []);
+        return [...new Set([...shown([...rough, ...written]), ...this.crowded])];
     };
     stamp = (uri, path) => {
         const paths = this.claims(uri);
@@ -107,6 +173,15 @@ class Targets {
             return '';
         const p = this.get(path);
         return p ? (p.ok ? '' : (this.read(path) ?? '')) : this.mark(path);
+    };
+    content = () => {
+        if (this.all === undefined) {
+            const hash = createHash('sha256');
+            for (const path of [...this.list()].sort())
+                hash.update(`${path}\0${this.read(path) ?? ''}\0`);
+            this.all = hash.digest('hex');
+        }
+        return this.all;
     };
     /** Numbers JavaScript would round, in the files read since the last call. */
     takeBigNumbers() {
@@ -133,7 +208,7 @@ function compareSchema(oldText, newText, opts) {
     if (!o.ok || !n.ok) {
         const reason = !n.ok ? `could not be parsed: ${n.reason}` : `the old revision could not be parsed: ${o.ok ? '' : o.reason}`;
         if (oldText === newText)
-            return { changes: [], skipped: `${reason} (the same in both revisions)` };
+            return { changes: [], skipped: isYaml(opts.label) ? 'it is not JSON. The tool reads YAML only where a $ref leads to it, so a change in what this file refers to is not seen' : `${reason} (the same in both revisions)` };
         return { changes: [change('JS902', opts.label, '', `${n.ok ? reason.replace(/^t/, 'T') : `This file ${reason}`}.`)], skipped: reason };
     }
     const changes = diffSchemas(o.value, n.value, opts);
@@ -141,6 +216,13 @@ function compareSchema(oldText, newText, opts) {
     if (big(o.bigNumbers, opts.old) !== big(n.bigNumbers, opts.now))
         changes.push(change('JS900', opts.label, '', 'Numbers with more than 15 digits changed. The tool cannot compare them exactly.'));
     return { changes };
+}
+/** Does this file name a draft? One that cannot be parsed is judged on its text, with the escapes in it resolved. */
+function saysSchema(text) {
+    const parsed = parseJson(text);
+    if (parsed.ok)
+        return /json-schema\.org/i.test(String(own(parsed.value, '$schema') ?? ''));
+    return /"\$schema"\s*:\s*"[^"]*json-schema\.org/i.test(text.replace(/\\u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))));
 }
 export function runCheck(opts) {
     const git = new Git(opts.cwd);
@@ -228,16 +310,19 @@ function checkRepo(git, opts) {
     };
     const oldTargets = targets(oldRaw, oldLinks);
     const newTargets = targets(newRaw, newLinks);
+    const areSchemas = new Map();
     const isSchema = (e) => {
         if (!e || !maybeSchema(e))
             return false;
         if (namedSchema(e.path))
             return true;
+        const known = areSchemas.get(e.oid);
+        if (known !== undefined)
+            return known;
         const t = tooBig(e) ? undefined : text(e);
-        if (!t?.includes('json-schema.org'))
-            return false;
-        const parsed = parseJson(t);
-        return parsed.ok ? String(own(parsed.value, '$schema') ?? '').includes('json-schema.org') : /"\$schema"\s*:\s*"[^"]*json-schema\.org/.test(t);
+        const is = t !== undefined && saysSchema(t);
+        areSchemas.set(e.oid, is);
+        return is;
     };
     /** A link that cannot be followed leads somewhere else now, or to something else. */
     const strayed = (old, now) => !!old && !!now && (isLink(old) || isLink(now)) && (isLink(old) !== isLink(now) || old.oid !== now.oid || oldLinks.mark(old.path) !== newLinks.mark(now.path));
@@ -288,7 +373,7 @@ function checkRepo(git, opts) {
         const r = compare(old.path, now?.path ?? old.path);
         changes.push(...r.changes);
         // Some readers look up a relative $ref next to the link, others next to the file it leads to.
-        if (now && (old.real ?? now.real) !== undefined && [old, now].some((e) => text(e)?.includes('"$ref"'))) {
+        if (now && (old.real ?? now.real) !== undefined) {
             const said = new Set(r.changes.map((c) => JSON.stringify(c)));
             changes.push(...compare(old.real ?? old.path, now.real ?? now.path).changes.filter((c) => !said.has(JSON.stringify(c))));
         }

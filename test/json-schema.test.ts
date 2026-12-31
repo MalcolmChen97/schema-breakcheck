@@ -54,12 +54,13 @@ export const cases: [string, unknown, unknown, string[]][] = [
   ['JS015 opened', { additionalProperties: false }, {}, ['JS015 /additionalProperties']],
   ['JS015 false to schema', { additionalProperties: false }, { additionalProperties: str }, ['JS015 /additionalProperties']],
   ['JS016 file removed', {}, undefined, ['JS016']],
-  ...['title', 'description', 'examples', 'default', '$comment', 'deprecated', 'readOnly', 'writeOnly', 'markdownDescription', 'x-thing'].map((k): [string, S, S, string[]] => [`JS017 ${k}`, { [k]: 'x' }, { [k]: 'y' }, [`JS017 /${k}`]]),
+  ...['title', 'description', 'examples', 'default', '$comment', 'deprecated', 'readOnly', 'writeOnly', 'markdownDescription', 'x-taplo', 'x-intellij-html-description', 'x-tombi-toml-version'].map((k): [string, S, S, string[]] => [`JS017 ${k}`, { [k]: 'x' }, { [k]: 'y' }, [`JS017 /${k}`]]),
   ...['allOf', 'oneOf', 'prefixItems'].map((k): [string, S, S, string[]] => [`JS900 ${k}`, { [k]: [str] }, { [k]: [str, {}] }, [`JS900 /${k}`]]),
   ...['not', 'if', 'then', 'else', 'propertyNames', 'contains', 'unevaluatedProperties', 'unevaluatedItems'].map((k): [string, S, S, string[]] => [`JS900 ${k}`, { [k]: str }, { [k]: { type: 'string', title: 'x' } }, [`JS900 /${k}`]]),
   ['JS900 dependentSchemas', { dependentSchemas: { a: str } }, { dependentSchemas: { a: {} } }, ['JS900 /dependentSchemas']],
   ['JS900 dependentRequired', {}, { dependentRequired: { a: ['b'] } }, ['JS900 /dependentRequired']],
   ['JS900 unlisted keyword', { thing: 1 }, { thing: 2 }, ['JS900 /thing']],
+  ['JS900 x- of nobody the tool knows', { 'x-thing': 1 }, { 'x-thing': 2 }, ['JS900 /x-thing']],
   ['JS900 x-kubernetes-', { 'x-kubernetes-validations': 1 }, { 'x-kubernetes-validations': 2 }, ['JS900 /x-kubernetes-validations']],
   ['JS900 tuple items', { items: [str] }, { items: [str, str] }, ['JS900 /items']],
   ['JS901 remote $ref text', props({ a: { $ref: 'https://x.test/a' } }), props({ a: { $ref: 'https://x.test/b' } }), ['JS901 /properties/a/$ref']],
@@ -86,7 +87,7 @@ describe('JSON Schema rules', () => {
   });
 
   it('judges a new property against the rule that covered it before', () => {
-    expect(diff(props({}, { additionalProperties: str }), props({ a: { type: 'integer' } }, { additionalProperties: str }))).toEqual(['JS002 /properties/a', 'JS005 /properties/a/type']);
+    expect(diff(props({}, { additionalProperties: str }), props({ a: { type: 'integer' } }, { additionalProperties: str }))).toEqual(['JS005 /properties/a/type']);
     expect(diff({ required: ['a'] }, { required: ['a'], properties: { a: str } })).toEqual(['JS005 /properties/a/type']);
     expect(diff(props({}), props({ a: false }))).toEqual(['JS005 /properties/a']);
   });
@@ -115,11 +116,13 @@ describe('patternProperties and combinators', () => {
   });
   it('judges a new property against the pattern that covered it', () => {
     const p = pat({ '^x': { type: ['string', 'integer'] } });
-    expect(result(p, { ...p, properties: { x1: str } })).toEqual(['JS002 safe /properties/x1', 'JS005 breaking /properties/x1/type']);
-    expect(result(p, { ...p, properties: { a: str } })).toEqual(['JS002 safe /properties/a']);
+    expect(result(p, { ...p, properties: { x1: str } })).toEqual(['JS005 breaking /properties/x1/type']);
+    // Whether the pattern has the name or not, it tells some names from others.
+    expect(result(p, { ...p, properties: { a: str } })).toEqual(['JS900 unknown /properties/a']);
+    expect(result({ ...p, ...closed }, { ...p, ...closed, properties: { a: str } })).toEqual(['JS002 safe /properties/a']);
     // A pattern that could take very long to match is not run.
     const slow = pat({ '^(a+)+$': { type: ['string', 'integer'] } });
-    expect(result(slow, { ...slow, properties: { [`${'a'.repeat(60)}!`]: str } }).map((x) => x.split(' ')[0])).toEqual(['JS002', 'JS900']);
+    expect(result(slow, { ...slow, properties: { [`${'a'.repeat(60)}!`]: str } }).map((x) => x.split(' ')[0])).toEqual(['JS900']);
   });
   it('JS019 branches only added to anyOf', () => {
     expect(result({ anyOf: [str] }, { anyOf: [{ type: 'null' }, str] })).toEqual(['JS019 warning /anyOf']);
@@ -166,6 +169,69 @@ describe('patternProperties and combinators', () => {
     bad({ ...u, additionalProperties: true }, u);
     bad({ ...u, allOf: [{ additionalProperties: str }] }, { ...u, allOf: [{}] });
     bad({ unevaluatedItems: false, items: {} }, { unevaluatedItems: false });
+  });
+  describe('a property or an item that only a keyword beside it judged', () => {
+    const D = 'https://json-schema.org/draft/2020-12/schema';
+    const int = { type: 'integer' };
+    const add = (more: S, note: unknown = int): string[] => result({ $schema: D, ...props({ id: str }), ...more }, { $schema: D, ...props({ id: str, note }), ...more });
+    const at = '/properties/note';
+
+    it('is compared with unevaluatedProperties, as with additionalProperties', () => {
+      for (const k of ['additionalProperties', 'unevaluatedProperties']) {
+        expect(add({ [k]: str })).toEqual([`JS005 breaking ${at}/type`]);
+        expect(add({ [k]: str }, { type: 'string', maxLength: 3 })).toEqual([`JS009 breaking ${at}/maxLength`]);
+        for (const [v, note] of [[str, str], [false, int], [false, false]]) expect(add({ [k]: v }, note)).toEqual([`JS002 safe ${at}`]);
+        for (const v of [true, {}]) expect(add({ [k]: v })).toEqual([`${k === 'additionalProperties' ? 'JS002 safe' : 'JS900 unknown'} ${at}`]);
+      }
+    });
+    it('also without $schema', () => {
+      const s = (p: S): S => ({ properties: p, unevaluatedProperties: str });
+      expect(result(s({}), s({ note: int }))).toEqual([`JS005 breaking ${at}/type`]);
+    });
+    it('is unknown when something else may have evaluated it', () => {
+      const unknown = [`JS900 unknown ${at}`];
+      const u = { unevaluatedProperties: str };
+      const no = { unevaluatedProperties: false };
+      expect(add({ ...u, allOf: [props({ other: int })] })).toEqual(unknown);
+      expect(add({ ...u, $ref: '#/$defs/base', $defs: { base: props({ other: int }) } })).toEqual(unknown);
+      expect(add({ ...no, allOf: [props({ other: int })] })).toEqual(unknown);
+      // A keyword the tool does not know may evaluate properties too.
+      expect(add({ ...no, madeUp: 1 })).toEqual(unknown);
+      expect(add({ ...no, allOf: [{ additionalProperties: true }] })).toEqual(unknown);
+      expect(add({ ...no, allOf: [{ patternProperties: { '^n': {} } }] })).toEqual(unknown);
+      expect(add({ ...no, $ref: 'https://example.com/not-here.json' })).toEqual(unknown);
+      expect(add({ ...no, $dynamicRef: '#other', $defs: { x: { $dynamicAnchor: 'other' } } })).toEqual(unknown);
+      expect(add({ ...u, $schema: 'http://json-schema.org/draft-07/schema#' })).toEqual(unknown);
+    });
+    it('is unknown when the schema names it in another keyword, or says which undeclared names there may be', () => {
+      const unknown = [`JS900 unknown ${at}`];
+      for (const more of [{ propertyNames: { enum: ['id', 'note'] } }, { propertyNames: { maxLength: 9 } }, { allOf: [{ propertyNames: { maxLength: 9 } }] }, { not: { required: ['note'] } }, { enum: [{ note: 'x' }, {}] }, { const: { note: 'x' } }, { dependentRequired: { id: ['note'] } }, { dependentRequired: { id: ['other'] } }, { propertyNames: true }, { minProperties: 2 }, { maxProperties: 3 }, { enum: ['a'] }]) expect(add(more)).toEqual(unknown);
+      expect(add({ propertyNames: { maxLength: 9 }, additionalProperties: false })).toEqual([`JS002 safe ${at}`]);
+      expect(add({ minProperties: 2, additionalProperties: false })).toEqual([`JS002 safe ${at}`]);
+    });
+    it('in items, is compared with unevaluatedItems, and is unknown when contains names it', () => {
+      const items = (old: S, now: S, more: S): string[] => result({ $schema: D, ...old, ...more }, { $schema: D, ...now, ...more });
+      const [note, typed] = [{ properties: { note: int } }, { properties: { note: str } }];
+      expect(items({}, { items: note }, { unevaluatedItems: typed })).toEqual(['JS005 breaking /items/properties/note/type']);
+      expect(items({}, { items: str }, { unevaluatedItems: str })).toEqual([]);
+      expect(items({}, { items: str }, { unevaluatedItems: false })).toEqual(['JS006 warning /items']);
+      expect(items({}, { items: str }, { unevaluatedItems: str, contains: int })).toEqual(['JS900 unknown /items']);
+      expect(items({}, { items: note }, { contains: typed })).toEqual(['JS900 unknown /items/properties/note']);
+      expect(items({ items: {} }, { items: note }, { contains: typed })).toEqual(['JS900 unknown /items/properties/note']);
+      expect(items({ items: {} }, { items: note }, { unevaluatedItems: typed })).toEqual(['JS002 safe /items/properties/note']);
+    });
+    it('in a property that a pattern in the same schema also covers', () => {
+      const old = (p: S): S => props({ o: props(p) }, { patternProperties: { '^o': props({ note: str }) } });
+      expect(result(old({}), old({ note: int }))).toEqual(['JS900 unknown /properties/o/properties/note']);
+    });
+    it('additionalProperties added beside unevaluatedProperties is compared with it', () => {
+      const both = (u: unknown, more: S = {}): string[] => result({ $schema: D, unevaluatedProperties: u, ...more }, { $schema: D, unevaluatedProperties: u, additionalProperties: str, ...more });
+      expect(both(false)).toEqual(['JS015 warning /additionalProperties']);
+      expect(both(str)).toEqual([]);
+      expect(both(int)).toEqual(['JS005 breaking /additionalProperties/type']);
+      expect(both(true)).toEqual(['JS014 breaking /additionalProperties']);
+      expect(both(false, { allOf: [props({ a: int })] })).toEqual(['JS900 unknown /additionalProperties']);
+    });
   });
   it('JS900 a keyword that moved into or out of a combinator', () => {
     const before = { type: ['array', 'object'], items: props({ a: str, b: str }, { required: ['a'] }), maxProperties: 0 };
@@ -283,4 +349,19 @@ it('summarize puts the most serious class first', () => {
   expect(summarize([])).toEqual({ class: 'safe', counts: { breaking: 0, unknown: 0, warning: 0, safe: 0 } });
   expect(summarize([c('a', 'warning'), c('b', 'unknown')]).class).toBe('unknown');
   expect(summarize([c('a', 'unknown'), c('b', 'breaking')])).toEqual({ class: 'breaking', counts: { breaking: 1, unknown: 1, warning: 0, safe: 0 } });
+});
+
+it('a reference back to the whole schema, inside a keyword that can turn the answer around', () => {
+  const says = (key: string, wrap: (s: unknown) => unknown, now: object = { type: ['object', 'integer'] }): string[] => {
+    const $schema = `https://json-schema.org/draft/${key === '$recursiveRef' ? '2019-09' : '2020-12'}/schema`;
+    const base = { $schema, properties: { o: wrap({ [key]: '#' }) }, type: 'object' };
+    return diffJsonSchema(base, { ...base, ...now }).map((c) => c.class);
+  };
+  for (const key of ['$ref', '$recursiveRef', '$dynamicRef']) {
+    for (const wrap of [(s: unknown) => ({ not: s }), (s: unknown) => ({ oneOf: [s, {}] })]) expect(says(key, wrap)).toEqual(['warning', 'unknown']);
+    expect(new Set(says(key, (s) => s))).toEqual(new Set(['warning']));
+  }
+  // The other schema with the anchor changed, and something else uses it too.
+  const anchors = (b: object): object => ({ $schema: 'https://json-schema.org/draft/2020-12/schema', properties: { q: { $ref: '#/$defs/b' } }, not: { $dynamicRef: '#x' }, $defs: { a: { $dynamicAnchor: 'x' }, b: { $dynamicAnchor: 'x', ...b } } });
+  expect(diffJsonSchema(anchors({ type: 'object' }), anchors({ type: ['object', 'null'] })).map((c) => c.class)).toEqual(['warning', 'unknown']);
 });

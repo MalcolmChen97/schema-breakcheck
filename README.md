@@ -45,27 +45,36 @@ $ echo $?
 
 <!-- demo:end -->
 
-Each change is `breaking`, `warning`, `safe` or `unknown`. `unknown` means the tool cannot decide, and it says so instead of calling the change safe. [docs/RULES.md](docs/RULES.md) lists every rule.
+Each change is `breaking`, `warning`, `safe` or `unknown`. A change is `safe` only when the tool has a proof of it, and the JSON output names the proof. Without one it is `unknown`: the tool cannot decide, and says so. One convention is part of this: adding an optional property to an open object is `safe`, although data that already had an undeclared property with that name could now be rejected. [docs/RULES.md](docs/RULES.md) lists every rule.
 
 ## dbt
 
 **A column dropped from a model without an enforced contract is a warning, not breaking.** Without `contract: {enforced: true}`, the YAML is only documentation: dbt does not hold the model to it, so a column can leave the YAML and stay in the table, or the other way round. The files cannot prove which it was. With an enforced contract, the same change is breaking. Use `--strict` if you want warnings to fail too.
 
-Only a contract stated on the model itself counts. One that is inherited from `dbt_project.yml` is not seen. When `name`, `model-paths`, `vars` or `models` changes in that file, the result is `unknown` and names the changed keys.
+Only a contract stated on the model itself counts. One that is inherited from `dbt_project.yml` is not seen. When something in that file changes that can reach a model, such as `models`, `vars` or `data_tests`, the result is `unknown` and names the changed keys. The same goes for a model whose file moves to a folder that has other settings there.
 
 ## Command line
 
 Needs Node 20 or newer, and git.
 
+**It is not on npm yet.** Do not run `npx schema-breakcheck` or install that name from npm: until we publish it, a package with that name is not ours. Use a clone. The built files are in the repository, so there is nothing to build:
+
+```sh
+git clone https://github.com/coherera/schema-breakcheck.git
+cd schema-breakcheck && npm ci --omit=dev --ignore-scripts && npm link
+```
+
+`npm link` puts the `schema-breakcheck` command on your path. Then, in your own repository:
+
 ```sh
 # the working tree against the merge base with origin/HEAD, origin/main or origin/master
-npx schema-breakcheck check
+schema-breakcheck check
 
 # two revisions, and fail on warnings too
-npx schema-breakcheck check --base v1.4.0 --head HEAD --strict
+schema-breakcheck check --base v1.4.0 --head HEAD --strict
 
 # two files, without git
-npx schema-breakcheck diff old.json new.json --format json
+schema-breakcheck diff old.json new.json --format json
 ```
 
 | Exit code | Meaning |
@@ -106,7 +115,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # the base commit has to be there
-      - uses: coherera/schema-breakcheck@v0.1.0
+      - uses: coherera/schema-breakcheck@main # no release yet: replace main with a full commit SHA
 ```
 
 The job fails when something is breaking. When nothing is breaking but a change is `unknown`, the job passes with a warning annotation, and the comment says what could not be judged. The command line tool exits with 2 there.
@@ -135,6 +144,7 @@ When something is breaking, the comment ends with one line that links to CoreMod
 - In dbt YAML it looks only at `models:`. Sources, seeds and snapshots are not checked, and neither is a model that has no YAML entry.
 - It does not read SQL. A setting in a `config()` block of a model file is not seen.
 - It does not fetch a `$ref` that leads outside the repository, so it does not check what is there. If the text of one changes, the result is `unknown`.
+- It does not follow every name. Where a `$ref` leads into a file by a name that the tool does not find there, such as an `id` in draft 4, every change in the files read together is `breaking` or `unknown`. See [docs/RULES.md](docs/RULES.md#references-that-the-tool-cannot-follow).
 - It does not check a partial clone (`git clone --filter`) that lacks the files it needs. It stops with exit code 3.
 
 ## How it differs
@@ -153,6 +163,6 @@ console.log(summarize(changes).class);
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). To contribute, see [CONTRIBUTING.md](CONTRIBUTING.md) and [MAINTAINERS.md](https://github.com/coherera/schema-breakcheck/blob/main/MAINTAINERS.md). To report a security problem, see [SECURITY.md](SECURITY.md).
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). What changed in each version is in [CHANGELOG.md](https://github.com/coherera/schema-breakcheck/blob/main/CHANGELOG.md). To contribute, see [CONTRIBUTING.md](CONTRIBUTING.md) and [MAINTAINERS.md](https://github.com/coherera/schema-breakcheck/blob/main/MAINTAINERS.md). To report a security problem, see [SECURITY.md](SECURITY.md).
 
 Built by ARAMAI (https://aramai.net)

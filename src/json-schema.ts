@@ -1,6 +1,8 @@
 import { posix } from 'node:path';
-import { change, CLASS_ORDER, RULES, type Change, type ChangeClass, type RefResolver } from './types.js';
-import { canon, deepEqual, isObj, own, ptr, show, showList, type Obj } from './util.js';
+import { change, CLASS_ORDER, classFor, type Change, type ChangeClass, type RefResolver } from './types.js';
+import { disjoint, matches } from './pattern.js';
+import { evaluatesKnown, isAnnotation, Prover, type Proof } from './proof.js';
+import { addressOf, canon, decode, deepEqual, fileOf, fileUrl, isObj, isUrl, isVague, own, ptr, readings, roughUrl, show, showList, TOP, topOf, type Address, type Obj } from './util.js';
 
 /** Where a schema lives: needed to resolve the `$ref`s inside it, in its own revision. */
 interface Ctx {
@@ -8,19 +10,43 @@ interface Ctx {
   file: string;
   /** Base URI: `repo:///<file>`, or the nearest enclosing `$id`. */
   base: string;
+  /** The base for a reader who takes a relative `$id` at the top of a file for the whole name, when there is one: see wholeName. */
+  whole?: string | undefined;
+  /** The base has no single address, so nothing that starts from it has one. */
+  vague: boolean;
   /** The schema that `#/...` points into. */
   root: unknown;
-  /** Draft 7 and older: keywords next to `$ref` are ignored. */
-  legacy: boolean;
+  /** The draft that this part is read by: see draftOf. Empty when no file says so. */
+  draft: string;
 }
-interface Node {
+export interface Node {
   v: unknown;
   ctx: Ctx;
 }
 interface Doc {
   root: Node;
+  /** The schemas that the tool finds by name: those in the places where a draft from 6 on has schemas. */
   ids: Map<string, Node>;
   anchors: Map<string, Node>;
+  /** Every place where a schema can stand: see Side.place. */
+  known: Set<string>;
+  /** The file has a `$schema` of its own. */
+  dated: boolean;
+  /** An `$id` in it starts from the top of the repository, as in `/b.json`. */
+  slashed?: boolean;
+}
+/** Everything in a file that has a name, wherever it stands: also in an annotation, in an example, or by `id`. */
+interface Survey {
+  /** By `<URI>`, or `<URI>#<name>`. `hidden`: the tool does not find it by that name. */
+  names: Map<string, { node: Node; hidden: boolean }[]>;
+  /** By roughUrl, and without the name after the `#`. */
+  rough: Map<string, Node[]>;
+  /** By `$dynamicAnchor`, and under the empty name those with `$recursiveAnchor`. */
+  dynamic: Map<string, Node[]>;
+  /** The base URIs that a reference in this place may start from: see Side.place. */
+  bases: Map<string, string[]>;
+  /** The same for an object, wherever it stands. */
+  anywhere: Map<unknown, string[]>;
 }
 type Keywords = Map<string, Node>;
 type Expanded =
@@ -37,13 +63,16 @@ interface Found {
   cls?: ChangeClass;
   /** The rule of a change inside an anyOf or allOf branch, which is reported as JS020. */
   inner?: string;
+  /** Why the change is safe. Without it no change is. */
+  proof?: Proof;
 }
 
-const classOf = (f: Found): ChangeClass => f.cls ?? RULES[f.rule] ?? 'unknown';
+const classOf = (f: Found): ChangeClass => classFor(f.rule, f.proof, f.cls);
 
-const ANNOTATIONS = new Set(['title', 'description', 'examples', 'default', '$comment', 'deprecated', 'readOnly', 'writeOnly', 'markdownDescription']);
-/** Validators ignore these. Kubernetes is the exception: its API server enforces some x-kubernetes- keywords. */
-const isAnnotation = (k: string): boolean => ANNOTATIONS.has(k) || (k.startsWith('x-') && !k.startsWith('x-kubernetes-'));
+/** After these, everything the old schema accepted is still accepted. Not JS013: a format that is added or changed can reject. */
+const WIDER = new Set(['JS002', 'JS004', 'JS006', 'JS008', 'JS010', 'JS012', 'JS015', 'JS017', 'JS018', 'JS019']);
+const wider = (f: Found): boolean => WIDER.has(f.inner ?? f.rule) && ['safe', 'warning'].includes(classOf(f));
+
 const COMBINATORS = ['allOf', 'anyOf', 'oneOf'];
 /** Keywords whose subschemas judge the same value as the schema they stand in. */
 const IN_PLACE = [...COMBINATORS, 'if', 'then', 'else', 'dependentSchemas', 'dependencies'];
@@ -77,15 +106,6 @@ const ATOMS: Record<string, string[]> = {
 const ALL_ATOMS = new Set(Object.values(ATOMS).flat());
 const MAX_FOUND = 5000;
 
-function resolveUri(ref: string, base: string): string {
-  try {
-    return new URL(ref, base).href.replace(/#.*$/s, '');
-  } catch {
-    return `${base}\u0000${ref}`;
-  }
-}
-
-const isUrl = (s: string): boolean => /^[a-z][a-z0-9+.-]*:/i.test(s);
 const keyOf = (file: string): string => (isUrl(file) ? file : posix.normalize(file));
 
 /** How to find files of one revision. */
@@ -93,70 +113,191 @@ export interface Finder {
   resolve?: RefResolver | undefined;
   /** The path of the file that has this URL as its `$id`. */
   find?: ((uri: string) => string | undefined) | undefined;
+  /** Every file that has this URL as its `$id`. */
+  claims?: ((uri: string) => string[]) | undefined;
+  /** Every other file in which something has this URL as its `$id`, where the tool does not find a schema by name. */
+  tucked?: ((uri: string) => string[]) | undefined;
+  /** Every file in which something has this URL as its name for a reader who takes a relative `$id` at the top of a file for the whole name. */
+  whole?: ((uri: string) => string[]) | undefined;
+  /** Every file that has this URL as its `$id`, when all of them have the same text. */
+  copies?: ((uri: string) => string[]) | undefined;
   /** For a target that is there but cannot be read: something that changes when it changes. */
   stamp?: ((uri: string, path: string | undefined) => string) | undefined;
-}
-
-function decode(s: string): string {
-  try {
-    return decodeURIComponent(s);
-  } catch {
-    return s;
-  }
+  /** Differs when anything changed in a file that a reference can lead to. */
+  content?: (() => string) | undefined;
+  /** The files that a reference may mean, for one that leads to none: its text, its URL, and the path it stands for. */
+  maybe?: ((ref: string, uri: string, path: string | undefined) => string[]) | undefined;
 }
 
 /** Direct subschemas, by keyword. Never looks inside `enum`, `const`, `default` or unlisted keywords. */
 function* subschemas(v: unknown, withDefs: boolean): Generator<unknown> {
+  for (const [sub] of located(v, withDefs)) yield sub;
+}
+
+/** The same, each with the keys that lead to it. */
+function* located(v: unknown, withDefs: boolean): Generator<[unknown, string[]]> {
   if (!isObj(v)) return;
   for (const [k, sub] of Object.entries(v)) {
     if (SCHEMA_MAPS.has(k) && isObj(sub)) {
-      if (withDefs || !DEFS.includes(k)) yield* Object.values(sub);
-    } else if (SCHEMA_LISTS.has(k) && Array.isArray(sub)) yield* sub;
-    else if (SCHEMA_VALUES.has(k)) yield sub;
+      if (withDefs || !DEFS.includes(k)) for (const [name, x] of Object.entries(sub)) yield [x, [k, name]];
+    } else if (SCHEMA_LISTS.has(k) && Array.isArray(sub)) for (const [i, x] of (sub as unknown[]).entries()) yield [x, [k, String(i)]];
+    else if (SCHEMA_VALUES.has(k)) yield [sub, [k]];
   }
 }
 
+/** `7` or `2020-12` for the address of a draft. Anything else is a draft the tool does not know, and says which. */
+function draftOf($schema: unknown): string {
+  const m = typeof $schema === 'string' ? /^https?:\/\/json-schema\.org\/draft(?:-0([1-7])|\/(2019-09|2020-12|next))\/(?:hyper-)?schema#?$/.exec($schema) : null;
+  return m?.[1] ?? m?.[2] ?? `not known: ${canon($schema)}`;
+}
+/** Here `id` names a schema. */
+const isOld = (draft: string): boolean => /^[1-5]$/.test(draft);
+/** Here `$id` names a schema and `id` says nothing. When no draft is known, it can be either. */
+const isModern = (draft: string): boolean => /^([67]|2019-09|2020-12|next)$/.test(draft);
+/** Draft 7 and older: keywords next to `$ref` are ignored. */
+const isLegacy = (draft: string): boolean => /^[1-7]$/.test(draft);
+
+const BEFORE_6 = 'Before draft 6 a schema can be named by "id", which the tool does not follow, so it cannot say that this is safe.';
+/** More base URIs than this for one place, or more places with another meaning for one object, and the tool does not look which one is meant. */
+const MAX_BASES = 32;
+let sides = 0;
+
+const twoFiles = (a: string, b: string): string => JSON.stringify([a, b]);
+const split = (ref: string): [path: string, fragment: string] => {
+  const hash = ref.indexOf('#');
+  return hash < 0 ? [ref, ''] : [ref.slice(0, hash), decode(ref.slice(hash + 1))];
+};
+
 class Side {
   private docs = new Map<string, Doc | undefined>();
+  /** All that was read, in the order of explore. */
+  readonly files: Doc[] = [];
   readonly rootDoc: Doc;
   /** Some schema read so far uses unevaluatedProperties or unevaluatedItems. */
   unevaluated = false;
-  private legacy = false;
+  /** Why the tool may not know everything that judges a value, when there is a reason. Then no change is safe. */
+  doubt: string | undefined;
+  /** Some object has more names or places than the tool looks at. */
+  crowded = false;
+  /** Some reference has no single address, so it can lead to any file. */
+  stray = false;
+  private surveys = new Map<Doc, Survey>();
+  private readonly nr = sides++;
+  private numbers = new Map<unknown, number>();
+  private contexts = new Map<string, number>();
+  private numbered = new WeakMap<Ctx, number>();
+  private placed = new WeakMap<Ctx, Map<unknown, string>>();
+  /** By the number of an object: the contexts it was seen in. */
+  private seenIn = new Map<number, number[]>();
 
-  constructor(schema: unknown, file: string, private finder: Finder) {
-    this.legacy = /draft-0[3-7]/.test(String(own(schema, '$schema') ?? ''));
-    this.rootDoc = this.index(schema, file);
+  /** By its path: a file on its own, with what it leads to. */
+  private alone = new Map<string, Side>();
+  /** By two paths: do these files, which have the same text, mean the same? */
+  private copied = new Map<string, boolean>();
+
+  /** `inherited`: the draft for a file that names none itself. */
+  constructor(schema: unknown, file: string, readonly finder: Finder, inherited = '') {
+    this.rootDoc = this.index(schema, file, inherited);
     this.docs.set(keyOf(file), this.rootDoc);
+  }
+
+  private number(v: unknown): number {
+    let nr = this.numbers.get(v);
+    if (nr === undefined) this.numbers.set(v, (nr = this.numbers.size));
+    return nr;
+  }
+
+  /**
+   * The key for all that is remembered about a schema. The object alone is not enough: an alias in a YAML file is one
+   * object in several places, and what it means depends on the file, the base URI, the schema that `#/...` starts from
+   * and the draft. Two places where all of these are the same mean the same, so the way to them is not in the key.
+   */
+  place(n: Node): string {
+    let here = this.placed.get(n.ctx);
+    if (!here) this.placed.set(n.ctx, (here = new Map()));
+    let key = here.get(n.v);
+    if (key === undefined) here.set(n.v, (key = this.placeOf(this.enter(n.v, n.ctx))));
+    return key;
+  }
+
+  private placeOf({ v, ctx }: Node): string {
+    const nr = this.number(v);
+    if (typeof v !== 'object' || v === null) return `${this.nr}.${nr}`;
+    let context = this.numbered.get(ctx);
+    if (context === undefined) {
+      const key = JSON.stringify([ctx.file, ctx.base, ctx.whole, ctx.vague, this.number(ctx.root), ctx.draft]);
+      context = this.contexts.get(key) ?? this.contexts.size;
+      this.contexts.set(key, context);
+      this.numbered.set(ctx, context);
+    }
+    const all = this.seenIn.get(nr);
+    if (!all) this.seenIn.set(nr, [context]);
+    else if (!all.includes(context)) {
+      // Aliases that go round in a circle can have a new address in every round. This is where that ends.
+      if (all.length >= MAX_BASES) {
+        this.crowded = true;
+        this.doubt ??= `${show(this.fileName(ctx))} has a schema that stands in too many places with different addresses, so the tool cannot say that this is safe.`;
+        [context] = all as [number];
+      } else all.push(context);
+    }
+    return `${this.nr}.${nr}.${context}`;
   }
 
   /** The context that applies inside `v`: an `$id` starts a new base. */
   enter(v: unknown, ctx: Ctx): Node {
-    if (ctx.root === v) return { v, ctx };
+    // What stands beside a `$ref` is a part of the schema with the `$ref`, and `#` is still that one.
+    if (ctx.root === ((isObj(v) ? besideRef.get(v) : undefined) ?? v)) return { v, ctx };
     let next = ctx;
     const dialect = own(v, '$schema');
-    if (typeof dialect === 'string') next = { ...next, legacy: /draft-0[3-7]/.test(dialect) };
+    if (typeof dialect === 'string') next = { ...next, draft: draftOf(dialect) };
     const id = own(v, '$id');
-    if (typeof id === 'string' && id !== '' && !id.startsWith('#') && !(next.legacy && typeof own(v, '$ref') === 'string')) {
-      next = { ...next, base: resolveUri(id, ctx.base), root: v };
+    if (typeof id === 'string' && id !== '' && !id.startsWith('#') && !(isLegacy(next.draft) && typeof own(v, '$ref') === 'string')) {
+      const to = this.address(id, ctx);
+      next = { ...next, base: readings(to)[0], whole: this.wholeName(id, ctx), vague: isVague(id, to), root: v };
     }
     return { v, ctx: next };
   }
 
-  private fileBase(file: string): string {
-    if (isUrl(file)) return file;
-    return `repo:///${file.split('/').map(encodeURIComponent).join('/')}`;
+  /**
+   * The base inside a schema with this `$id`, for a reader who takes a relative `$id` at the top of a file for the whole
+   * name and does not start it from where the file is. Undefined when that is no other base.
+   */
+  private wholeName(id: string, ctx: Ctx): string | undefined {
+    const from = ctx.root === undefined ? (isUrl(id) ? undefined : TOP) : ctx.whole;
+    return from === undefined ? undefined : topOf(readings(addressOf(id, from))[0]);
   }
 
-  private index(schema: unknown, file: string): Doc {
-    const base = this.fileBase(file);
-    const root = this.enter(schema, { side: this, file, base, root: undefined, legacy: this.legacy });
+  /** What a reference or an `$id` in this place stands for. */
+  private address(ref: string, ctx: Ctx): Address {
+    const to = addressOf(ref, ctx.base);
+    return to.sure && ctx.vague && !isUrl(ref) ? { sure: false, readings: [to.url], forms: to.forms } : to;
+  }
+
+  private fileBase(file: string): Address {
+    return isUrl(file) ? addressOf(file) : { sure: true, url: fileUrl(file), forms: [] };
+  }
+
+  /** `inherited`: the draft for a file that names none itself. */
+  private index(schema: unknown, file: string, inherited: string): Doc {
+    const from = this.fileBase(file);
+    const [base] = readings(from);
+    const $schema = own(schema, '$schema');
+    const root = this.enter(schema, { side: this, file, base, vague: !from.sure, root: undefined, draft: $schema === undefined ? inherited : draftOf($schema) });
     if (root.ctx.root === undefined) root.ctx = { ...root.ctx, root: schema };
-    const doc: Doc = { root, ids: new Map([[base, root]]), anchors: new Map() };
+    const doc: Doc = { root, ids: new Map([[base, root]]), anchors: new Map(), known: new Set(), dated: $schema !== undefined };
+    this.files.push(doc);
     const stack: Node[] = [root];
     while (stack.length > 0) {
       const n = stack.pop() as Node;
-      if (!isObj(n.v)) continue;
+      // An alias in a YAML file can lead back to where it stands.
+      const at = this.place(n);
+      if (!isObj(n.v) || doc.known.has(at)) continue;
+      doc.known.add(at);
       if (Object.hasOwn(n.v, 'unevaluatedProperties') || Object.hasOwn(n.v, 'unevaluatedItems')) this.unevaluated = true;
+      if (isOld(n.ctx.draft) || (!isModern(n.ctx.draft) && typeof own(n.v, 'id') === 'string')) this.doubt ??= BEFORE_6;
+      if (n.ctx.draft.startsWith('not known') && typeof own(n.v, '$ref') === 'string' && besidesRef(n.v, true).some((k) => !IDENTITY.has(k))) {
+        this.doubt ??= 'The $schema names a draft that the tool does not know, and drafts do not agree on keywords next to a $ref, so it cannot say that this is safe.';
+      }
       if (n.ctx.root === n.v && !doc.ids.has(n.ctx.base)) doc.ids.set(n.ctx.base, n);
       const id = own(n.v, '$id');
       for (const a of [own(n.v, '$anchor'), own(n.v, '$dynamicAnchor'), typeof id === 'string' && id.startsWith('#') ? id.slice(1) : undefined]) {
@@ -167,6 +308,274 @@ class Side {
     return doc;
   }
 
+  /** Looks at every object in a file. It takes a name for a name wherever it stands, because validators do not agree on that. */
+  private survey(doc: Doc): Survey {
+    const done = this.surveys.get(doc);
+    if (done) return done;
+    const out: Survey = { names: new Map(), rough: new Map(), dynamic: new Map(), bases: new Map(), anywhere: new Map() };
+    this.surveys.set(doc, out);
+    const put = <T>(into: Map<string, T[]>, key: string, x: T): void => void (into.get(key)?.push(x) ?? into.set(key, [x]));
+    const stack: { v: unknown; ctx: Ctx; bases: string[] }[] = [{ v: doc.root.v, ctx: doc.root.ctx, bases: readings(this.fileBase(doc.root.ctx.file)) }];
+    while (stack.length > 0) {
+      const { v, ctx: above, bases: from } = stack.pop() as (typeof stack)[number];
+      if (Array.isArray(v)) {
+        for (const x of v as unknown[]) if (typeof x === 'object') stack.push({ v: x, ctx: above, bases: from });
+        continue;
+      }
+      if (!isObj(v)) continue;
+      const n = this.enter(v, above);
+      const at = this.place(n);
+      const known = doc.known.has(at);
+      const ids = [own(v, '$id'), isModern(n.ctx.draft) ? undefined : own(v, 'id')].filter((x) => typeof x === 'string').map(split);
+      const moved = ids.flatMap(([path]) => (path === '' ? [] : from.flatMap((b) => readings(addressOf(path, b)))));
+      const sure = known && isModern(n.ctx.draft) && !(isLegacy(n.ctx.draft) && typeof own(v, '$ref') === 'string');
+      const seen = out.bases.get(at);
+      const bases = moved.length === 0 && !seen ? from : [...new Set([...(seen ?? []), ...(sure && moved.length > 0 ? [] : from), ...moved])];
+      // The same object can stand in several places that mean the same.
+      if (seen && bases.length === seen.length) continue;
+      if (bases.length > MAX_BASES) {
+        this.crowded = true;
+        this.doubt ??= `${show(this.fileName(n.ctx))} has too many schemas with a name inside each other, so the tool cannot say that this is safe.`;
+        continue;
+      }
+      out.bases.set(at, bases);
+      out.anywhere.set(v, [...new Set([...(out.anywhere.get(v) ?? []), ...bases])]);
+      const name = (uri: string, fragment: string): void => {
+        const key = fragment === '' ? uri : `${uri}#${fragment}`;
+        const found = (fragment === '' ? doc.ids : doc.anchors).get(key);
+        put(out.names, key, { node: n, hidden: !found || this.place(found) !== at });
+        put(out.rough, roughUrl(uri), n);
+      };
+      for (const [path, fragment] of ids) for (const b of from) if (path !== '' || fragment !== '') for (const uri of path === '' ? [b] : readings(addressOf(path, b))) name(uri, fragment);
+      for (const k of ['$anchor', '$dynamicAnchor']) if (typeof v[k] === 'string' && Object.hasOwn(v, k)) for (const b of bases) name(b, v[k]);
+      if (typeof own(v, '$dynamicAnchor') === 'string') put(out.dynamic, v.$dynamicAnchor as string, n);
+      if (own(v, '$recursiveAnchor') === true) put(out.dynamic, '', n);
+      for (const x of Object.values(v)) if (typeof x === 'object') stack.push({ v: x, ctx: n.ctx, bases });
+    }
+    return out;
+  }
+
+  /**
+   * The names in this file that only a survey finds. Data has an `id` too, and a list of schemas has their addresses
+   * there. So `id` counts only in a file that names a draft, or has `properties` or definitions at the top.
+   */
+  hiddenNames(): string[] {
+    const { root } = this.rootDoc;
+    const schema = isOld(root.ctx.draft) || isModern(root.ctx.draft) || ['properties', ...DEFS].some((k) => isObj(own(root.v, k)));
+    return [...this.survey(this.rootDoc).names].filter(([, all]) => all.some((x) => x.hidden && (schema || typeof own(x.node.v, '$id') === 'string'))).map(([name]) => name.replace(/#.*$/s, ''));
+  }
+
+  private fileName(ctx: Ctx): string {
+    // While the first file is still being read, there is no other to name it from.
+    const from = (this.rootDoc as Doc | undefined)?.root.ctx.file ?? ctx.file;
+    return isUrl(ctx.file) ? ctx.file : posix.relative(posix.dirname(from), ctx.file);
+  }
+
+  /**
+   * Reads every file that this schema leads to, and looks for references that the tool cannot follow although they lead,
+   * or may lead, into one of these files. One that leads to none of them is not in doubt: it leaves the repository.
+   */
+  explore(): void {
+    const seen = new Set<string>();
+    const refs: { k: string; ref: string; n: Node }[] = [];
+    const stack: Node[] = [this.rootDoc.root];
+    const visit = (): void => {
+      while (stack.length > 0) {
+        const n = stack.pop() as Node;
+        if (!isObj(n.v) || seen.has(this.place(n))) continue;
+        seen.add(this.place(n));
+        for (const k of ['$ref', ...DYNAMIC]) {
+          const ref = own(n.v, k);
+          if (typeof ref !== 'string') continue;
+          refs.push({ k, ref, n });
+          const to = this.resolve(ref, n.ctx);
+          if (to) stack.push(to);
+        }
+        // In the order of the names, so that the files come in the same order when only the order of keys differs.
+        const subs = [...located(n.v, n.ctx.file === this.rootDoc.root.ctx.file)].map(([sub, at]) => [ptr(...at), sub] as const).sort(([a], [b]) => (a < b ? -1 : 1));
+        for (const [, sub] of subs) stack.push(this.enter(sub, n.ctx));
+        for (const k of Object.keys(n.v).sort()) if (isOpaque(k)) stack.push(...refsIn({ v: n.v[k], ctx: n.ctx }));
+      }
+    };
+    visit();
+    for (let size = -1; size !== seen.size + this.files.length; ) {
+      size = seen.size + this.files.length;
+      for (const { k, ref, n } of refs) {
+        const [path] = split(ref);
+        if (path !== '' && !this.address(path, n.ctx).sure) {
+          this.stray = true;
+          this.doubt ??= `${k} ${show(ref)} in ${this.fileName(n.ctx)} has no single address: what it stands for depends on who reads it, so the tool cannot say that this is safe.`;
+        }
+        const { missing, others } = this.elsewhere(k, ref, n, seen);
+        if (!missing && others.length === 0) continue;
+        this.doubt ??= `${k} ${show(ref)} in ${this.fileName(n.ctx)} ${missing ? 'leads into a file that the tool read, to a place that it cannot find there' : 'can lead to a place that the tool does not follow'}, so it cannot say that this is safe.`;
+        stack.push(...others);
+      }
+      visit();
+    }
+    // Without a $schema a file is read like the root, and another validator reads it like the file that refers to it.
+    const legacy = isLegacy(this.rootDoc.root.ctx.draft);
+    const undated = this.files.find((d) => d !== this.rootDoc && !d.dated);
+    if (undated && this.files.some((d) => isLegacy(d.root.ctx.draft) !== legacy)) this.doubt ??= `${this.fileName(undated.root.ctx)} names no draft, and it is read together with files of different drafts, so the tool cannot say that this is safe.`;
+  }
+
+  /** Where a reference may lead to, other than to what `resolve` answers. `missing`: it leads into a file that was read, and `resolve` finds nothing there. */
+  private elsewhere(k: string, ref: string, n: Node, seen: Set<string>): { missing: boolean; others: Node[] } {
+    const [path, fragment] = split(ref);
+    const to = this.resolve(ref, n.ctx);
+    const target = to && this.place(to);
+    const others = new Set<Node>();
+    const doc = this.docs.get(keyOf(n.ctx.file)) as Doc;
+    /** No file and no schema has the address. */
+    const lost = !to && path !== '' && this.resolve(path, n.ctx) === undefined;
+    const { bases, anywhere } = this.survey(doc);
+    const from = bases.get(this.place(n)) ?? anywhere.get(n.v) ?? [n.ctx.base];
+    for (const uri of new Set(path === '' ? from : from.flatMap((base) => readings(addressOf(path, base))))) {
+      const at: Node[] = [];
+      if (path !== '') {
+        // `resolve` takes the file next to this one before the one that the base URI leads to.
+        const file = this.finder.find?.(uri) ?? fileOf(uri);
+        const other = file === undefined || this.docs.get(keyOf(n.ctx.file))?.ids.has(uri) ? undefined : this.load(file, n.ctx.file);
+        if (other) {
+          at.push(other.ids.get(uri) ?? other.root);
+          // Which of several files with the same text is meant matters when a reference in it starts from where it is.
+          for (const copy of this.finder.copies?.(uri) ?? []) if (copy !== file && !this.sameCopy(other, copy)) others.add((this.load(copy, n.ctx.file) ?? other).root);
+        }
+        if (lost) {
+          // Whatever the name after the `#` is: the tool does not know that this is the file.
+          for (const maybe of this.finder.maybe?.(path, uri, this.relative(path, n.ctx)) ?? []) {
+            const doc = this.load(maybe, n.ctx.file);
+            if (doc) others.add(doc.root);
+          }
+          for (const d of this.files) for (const x of this.survey(d).rough.get(roughUrl(uri)) ?? []) others.add(x);
+        }
+      }
+      const pointer = fragment === '' || fragment.startsWith('/');
+      for (const d of this.files) for (const x of this.survey(d).names.get(pointer ? uri : `${uri}#${fragment}`) ?? []) {
+        // Two files that were read can have the same name in them, and then it matters when they differ.
+        if (x.hidden || !to || (d !== this.docs.get(keyOf(to.ctx.file)) && !this.alike(this.apart(x.node), this.apart(to)))) at.push(x.node);
+      }
+      for (const x of at) {
+        const there = pointer ? this.point(x, fragment) : x;
+        if (!there) continue;
+        // An anchor that a dynamic reference can end at, and that is compared where it stands, is no other place.
+        const compared = k === '$dynamicRef' && !pointer && own(there.v, '$dynamicAnchor') === fragment && seen.has(this.place(there));
+        if (this.place(there) !== target && !compared) others.add(there);
+      }
+    }
+    // Which anchor a dynamic reference means depends on the way that leads to it.
+    if (k !== '$ref' && (!to || (k === '$dynamicRef' ? own(to.v, '$dynamicAnchor') === fragment : own(to.v, '$recursiveAnchor') === true))) {
+      for (const d of this.files) for (const x of this.survey(d).dynamic.get(k === '$dynamicRef' ? fragment : '') ?? []) if (!seen.has(this.place(x))) others.add(x);
+    }
+    if (path !== '') for (const x of this.otherFiles(path, n.ctx, this.resolve(path, n.ctx))) others.add(x);
+    return { missing: !to && this.resolve(path, n.ctx) !== undefined, others: [...others] };
+  }
+
+  /** The files that a reference leads to for another reader, when `to` is where it leads here. */
+  private otherFiles(path: string, ctx: Ctx, to: Node | undefined): Node[] {
+    const mine = to && keyOf(to.ctx.file);
+    const files = new Set<string>();
+    // Several files that differ have the address. Which one a validator has under it depends on what it is given.
+    const [uri] = readings(this.address(path, ctx));
+    const there = fileOf(uri);
+    // An `$id` in the same file comes before the same one in another file: see docs/RULES.md. Not before a path.
+    const doc = this.docs.get(keyOf(ctx.file));
+    const has = doc?.ids.has(uri) === true;
+    // `/b.json` and `b.json` are one address in a repository, and two names for a validator that keeps them as they are.
+    const here = has && (there === undefined || (!path.startsWith('/') && !slashed(doc)));
+    const claims = here ? [] : (this.finder.claims?.(uri) ?? []);
+    if (claims.length > 1 && this.finder.find?.(uri) === undefined) for (const file of claims) files.add(file);
+    if (!here) for (const file of this.finder.tucked?.(uri) ?? []) files.add(file);
+    // One schema has it by its `$id`, and a file by its path.
+    if ((has || claims.length > 0) && there !== undefined) files.add(there);
+    // The reader who takes a relative $id for the whole name. It knows a file by that, or by its path.
+    if (!isUrl(path)) {
+      const [asked] = readings(addressOf(path, ctx.whole ?? ctx.base));
+      const name = topOf(asked);
+      const named = this.finder.whole?.(name) ?? [];
+      const file = fileOf(name);
+      // It cannot have two files with one name. When the file next to this one is followed here and has it, as in a folder for each version, that is the one.
+      const next = mine !== undefined && mine === this.relative(path, ctx) ? own(this.docs.get(mine)?.root.v, '$id') : undefined;
+      if (typeof next !== 'string' || TOP + split(next)[0] !== asked) {
+        if (!(here && named.includes(ctx.file))) for (const f of named) files.add(f);
+        if (file !== undefined) files.add(file);
+      }
+    }
+    return [...files].flatMap((file) => {
+      const root = keyOf(file) === mine ? undefined : this.load(file, ctx.file)?.root;
+      return !root || (to && this.place(to) === this.place(this.docOf(to).root) && this.alike(this.apart(root), this.apart(to))) ? [] : [root];
+    });
+  }
+
+  private docOf(n: Node): Doc {
+    return this.docs.get(keyOf(n.ctx.file)) as Doc;
+  }
+
+  /** The same schema, read apart from the others, so that a look at what it leads to does not count as reading that. */
+  private apart(n: Node): Node {
+    const doc = this.docOf(n);
+    let side = this.alone.get(n.ctx.file);
+    if (!side) this.alone.set(n.ctx.file, (side = new Side(doc.root.v, n.ctx.file, this.finder, doc.root.ctx.draft)));
+    return { v: n.v, ctx: { ...n.ctx, side } };
+  }
+
+  private sameCopy(doc: Doc, path: string): boolean {
+    const { file, draft } = doc.root.ctx;
+    const key = twoFiles(file, path);
+    let same = this.copied.get(key);
+    if (same === undefined) {
+      const value = this.finder.resolve?.(path, file);
+      same = value !== undefined && this.alike(this.apart(doc.root), new Side(value, path, this.finder, draft).rootDoc.root);
+      this.copied.set(key, same);
+    }
+    return same;
+  }
+
+  /** Do two schemas in two files say the same? Equal text does not, when a reference in it leads to something else from the other file. */
+  private alike(a: Node, b: Node): boolean {
+    const seen = new Set<string>();
+    const whole: string[] = [];
+    const stack: [Node, Node][] = [[a, b]];
+    while (stack.length > 0) {
+      const [x, y] = stack.pop() as [Node, Node];
+      if (x.v === y.v && keyOf(x.ctx.file) === keyOf(y.ctx.file) && x.ctx.base === y.ctx.base && x.ctx.root === y.ctx.root && x.ctx.draft === y.ctx.draft) continue;
+      const key = `${placeOf(x)} ${placeOf(y)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (x.v === x.ctx.side.docOf(x).root.v && y.v === y.ctx.side.docOf(y).root.v) {
+        const files = twoFiles(x.ctx.file, y.ctx.file);
+        if (this.copied.get(files)) continue;
+        whole.push(files);
+      }
+      if (x.ctx.side.crowded || y.ctx.side.crowded || x.ctx.draft !== y.ctx.draft) return false;
+      if (!isObj(x.v) || !isObj(y.v)) {
+        if (!Array.isArray(x.v) || !Array.isArray(y.v)) {
+          if (!deepEqual(x.v, y.v)) return false;
+          continue;
+        }
+        if (x.v.length !== y.v.length) return false;
+        for (const [i, v] of (x.v as unknown[]).entries()) stack.push([{ v, ctx: x.ctx }, { v: y.v[i], ctx: y.ctx }]);
+        continue;
+      }
+      const keys = Object.keys(x.v);
+      if (keys.length !== Object.keys(y.v).length) return false;
+      for (const k of keys) {
+        if (!Object.hasOwn(y.v, k)) return false;
+        stack.push([x.ctx.side.enter(x.v[k], x.ctx), y.ctx.side.enter(y.v[k], y.ctx)]);
+      }
+      for (const k of ['$ref', ...DYNAMIC]) {
+        const ref = own(x.v, k);
+        if (typeof ref !== 'string') continue;
+        const [to, there] = [x.ctx.side.resolve(ref, x.ctx), y.ctx.side.resolve(ref, y.ctx)];
+        if (to && there) stack.push([to, there]);
+        else if (to || there || x.ctx.side.stamp(ref, x.ctx) !== y.ctx.side.stamp(ref, y.ctx)) return false;
+      }
+    }
+    // Nothing was found to differ, so that holds for every two files on the way too.
+    for (const files of whole) this.copied.set(files, true);
+    return true;
+  }
+
   private load(path: string, from: string): Doc | undefined {
     if (this.docs.has(path)) return this.docs.get(path);
     let value: unknown;
@@ -175,16 +584,19 @@ class Side {
     } catch {
       value = undefined;
     }
-    const doc = value === undefined ? undefined : this.index(value, path);
+    const doc = value === undefined ? undefined : this.index(value, path, this.rootDoc.root.ctx.draft);
     this.docs.set(path, doc);
     return doc;
   }
 
   /** Where the target of a `$ref` may be: the file with that `$id`, the path next to this file, or the path from the top of the repository. */
-  private places(path: string, uri: string, ctx: Ctx): string[] {
+  private places(path: string, to: Address, ctx: Ctx): string[] {
+    const [uri] = readings(to);
     const out: (string | undefined)[] = [this.finder.find?.(uri), this.relative(path, ctx)];
-    if (uri.startsWith('repo:///')) out.push(decode(uri.slice('repo:///'.length)));
-    else if (!this.finder.find && isUrl(uri)) out.push(uri);
+    const file = fileOf(uri);
+    if (file !== undefined) out.push(file);
+    // Whoever looks the address up may know it in another form.
+    else if (!this.finder.find) out.push(...readings(to), ...to.forms);
     return [...new Set(out.filter((p) => p !== undefined && p !== ''))] as string[];
   }
 
@@ -198,30 +610,38 @@ class Side {
   stamp(ref: string, ctx: Ctx): string {
     const path = ref.replace(/#.*$/s, '');
     if (path === '') return '';
-    const uri = resolveUri(path, ctx.base);
-    return this.finder.stamp?.(uri, this.relative(path, ctx) ?? (uri.startsWith('repo:///') ? decode(uri.slice('repo:///'.length)) : undefined)) ?? '';
+    const [uri] = readings(this.address(path, ctx));
+    return this.finder.stamp?.(uri, this.relative(path, ctx) ?? fileOf(uri)) ?? '';
   }
 
   resolve(ref: string, ctx: Ctx): Node | undefined {
-    const hash = ref.indexOf('#');
-    const path = hash < 0 ? ref : ref.slice(0, hash);
-    const fragment = decode(hash < 0 ? '' : ref.slice(hash + 1));
+    const [path, fragment] = split(ref);
     let doc = this.docs.get(keyOf(ctx.file));
     let at: Node | undefined = { v: ctx.root, ctx };
     if (path !== '') {
-      const uri = resolveUri(path, ctx.base);
+      const to = this.address(path, ctx);
+      const [uri] = readings(to);
       at = doc?.ids.get(uri);
       if (!at) {
-        for (const file of this.places(path, uri, ctx)) {
+        for (const file of this.places(path, to, ctx)) {
           doc = this.load(file, ctx.file);
-          at = doc?.ids.get(uri) ?? doc?.root;
+          // A file that was found by a name which something else in it has is not what is meant.
+          const named = doc && !doc.ids.has(uri) && this.finder.find?.(uri) === file ? this.survey(doc).names.get(uri) : undefined;
+          const top = doc && this.place(doc.root);
+          at = named?.every((x) => this.place(x.node) !== top) ? undefined : (doc?.ids.get(uri) ?? doc?.root);
           if (at) break;
         }
       }
     }
     if (!at || fragment === '') return at;
-    if (!fragment.startsWith('/')) return doc?.anchors.get(`${at.ctx.base}#${fragment}`);
-    for (const raw of fragment.slice(1).split('/')) {
+    return fragment.startsWith('/') ? this.point(at, fragment) : doc?.anchors.get(`${at.ctx.base}#${fragment}`);
+  }
+
+  /** Follows a JSON pointer. */
+  private point(from: Node, pointer: string): Node | undefined {
+    let at = from;
+    if (pointer === '') return at;
+    for (const raw of pointer.slice(1).split('/')) {
       const key = raw.replaceAll('~1', '/').replaceAll('~0', '~');
       const parent: unknown = at.v;
       let next: unknown;
@@ -234,8 +654,42 @@ class Side {
   }
 }
 
+/** A reference that has no single address can lead to any file. */
+const sameContent = (x: Side, y: Side): boolean => !(x.stray || y.stray) || x.finder.content?.() === y.finder.content?.();
+
+/** True when both revisions read the same content, whatever the files are called now. */
+function sameFiles(x: Side, y: Side): boolean {
+  return x.files.length === y.files.length && x.files.every((d, i) => deepEqual(d.root.v, y.files[i]?.root.v));
+}
+
+const placeOf = (n: Node): string => n.ctx.side.place(n);
+
+const LISTED = new Set([...SCHEMA_MAPS, ...SCHEMA_LISTS, ...SCHEMA_VALUES, ...IDENTITY, '$ref', '$dynamicRef', '$recursiveRef', 'enum', 'const']);
+/** A keyword in which the tool does not know what is a schema. */
+const isOpaque = (k: string): boolean => !LISTED.has(k) && !isAnnotation(k);
+
+/** Every object in there that has a `$ref`. */
+function refsIn(node: Node): Node[] {
+  const out: Node[] = [];
+  const seen = new Set<string>();
+  const stack = [node];
+  while (stack.length > 0) {
+    const { v, ctx } = stack.pop() as Node;
+    if (typeof v !== 'object' || v === null) continue;
+    const at = placeOf({ v, ctx });
+    if (seen.has(at)) continue;
+    seen.add(at);
+    if (Array.isArray(v)) for (const x of v as unknown[]) stack.push({ v: x, ctx });
+    if (!isObj(v)) continue;
+    const n = ctx.side.enter(v, ctx);
+    if (typeof own(v, '$ref') === 'string') out.push(n);
+    for (const k of Object.keys(v).sort()) stack.push({ v: v[k], ctx: n.ctx });
+  }
+  return out;
+}
+
 /** A schema with its `$ref` followed. The target and its siblings are merged when that cannot change the meaning. */
-function expand(node: Node, seen: Set<unknown> = new Set()): Expanded {
+function expand(node: Node, seen: Set<string> = new Set()): Expanded {
   const { v, ctx } = node;
   if (v === true) return { kind: 'schema', kw: new Map(), ctx };
   if (v === false) return { kind: 'false' };
@@ -246,8 +700,9 @@ function expand(node: Node, seen: Set<unknown> = new Set()): Expanded {
   if (typeof ref !== 'string') return { kind: 'schema', kw, ctx };
 
   const target = ctx.side.resolve(ref, ctx);
-  if (!target || seen.has(v)) return { kind: 'unresolved', ref, stamp: target ? '' : ctx.side.stamp(ref, ctx), kw };
-  seen.add(v);
+  const at = placeOf(node);
+  if (!target || seen.has(at)) return { kind: 'unresolved', ref, stamp: target ? '' : ctx.side.stamp(ref, ctx), kw };
+  seen.add(at);
   const to = expand(target, seen);
   const notes: [string, Node][] = [];
   const asserts: [string, Node][] = [];
@@ -255,16 +710,16 @@ function expand(node: Node, seen: Set<unknown> = new Set()): Expanded {
   const assertObj = Object.fromEntries(asserts.map(([k, n]) => [k, n.v]));
 
   if (to.kind === 'bad') return to;
-  if (asserts.length > 0 && !ctx.legacy && !(to.kind === 'schema' && mergeable(to.kw, asserts))) {
+  if (asserts.length > 0 && !isLegacy(ctx.draft) && !(to.kind === 'schema' && mergeable(to.kw, asserts))) {
     return { kind: 'split', target, siblings: siblingNode(node) };
   }
   if (to.kind === 'false') return to;
   if (to.kind === 'split') return to;
   const merged: Keywords = new Map([...to.kw].filter(([k]) => !IDENTITY.has(k)));
   for (const [k, n] of notes) merged.set(k, n);
-  if (!ctx.legacy || to.kind === 'unresolved') for (const [k, n] of asserts) merged.set(k, n);
+  if (!isLegacy(ctx.draft) || to.kind === 'unresolved') for (const [k, n] of asserts) merged.set(k, n);
   if (to.kind === 'unresolved') return { kind: 'unresolved', ref: to.ref, stamp: to.stamp, kw: merged };
-  const ignored = ctx.legacy && asserts.length > 0 ? { ...to.ignored, ...assertObj } : to.ignored;
+  const ignored = isLegacy(ctx.draft) && asserts.length > 0 ? { ...assertObj, ...(to.ignored ? { $ref: to.ignored } : {}) } : to.ignored;
   return { kind: 'schema', kw: merged, ctx, ...(ignored ? { ignored } : {}) };
 }
 
@@ -275,19 +730,53 @@ function mergeable(target: Keywords, siblings: [string, Node][]): boolean {
   return !GROUPS.some((g) => names.some((k) => g.includes(k)) && g.some((k) => target.has(k)));
 }
 
+/** What stands next to a `$ref`, as a schema of its own. Only a copy of the text, so it is the same in every place. */
 const siblingCache = new WeakMap<object, Obj>();
+/** From such a schema back to the one that has the `$ref`. */
+const besideRef = new WeakMap<object, Obj>();
 function siblingNode(node: Node): Node {
   const v = node.v as Obj;
   let rest = siblingCache.get(v);
   if (!rest) {
     rest = Object.fromEntries(Object.entries(v).filter(([k]) => k !== '$ref' && !DEFS.includes(k)));
     siblingCache.set(v, rest);
+    besideRef.set(rest, v);
   }
   return { v: rest, ctx: node.ctx };
 }
 
+/**
+ * Does nothing but its own `properties`, `items` and the like say what this schema has evaluated? Then what is left for
+ * unevaluatedProperties and unevaluatedItems is known, and they can be compared like additionalProperties and items.
+ * Never in draft 7: it does not have these keywords, and only some validators apply them there.
+ */
+function standsAlone(node: Node): boolean {
+  const n = node.ctx.side.enter(node.v, node.ctx);
+  const e = expand(n);
+  return !isLegacy(n.ctx.draft) && e.kind === 'schema' && !(isObj(n.v) && besideRef.has(n.v)) && [...e.kw.keys()].every(evaluatesKnown);
+}
+
+/** The objects of the file that this schema is written in: where a property that is added to it can have been added. */
+function sites(node: Node): unknown[] {
+  const beside = isObj(node.v) ? besideRef.get(node.v) : undefined;
+  if (beside) return [beside];
+  const chain: unknown[] = [];
+  const seen = new Set<string>();
+  let n: Node | undefined = node;
+  while (n && !seen.has(placeOf(n))) {
+    seen.add(placeOf(n));
+    n = n.ctx.side.enter(n.v, n.ctx);
+    chain.push(n.v);
+    const ref = own(n.v, '$ref');
+    n = typeof ref === 'string' ? n.ctx.side.resolve(ref, n.ctx) : undefined;
+  }
+  const declaring = chain.filter((v) => own(v, 'properties') !== undefined);
+  return declaring.length > 0 ? declaring : chain;
+}
+
 class Differ {
-  private ids = new Map<unknown, number>();
+  constructor(private prover: Prover) {}
+
   private cache = new Map<string, Found[]>();
   private active = new Set<string>();
   /** Pairs `same` has settled, so each part of a large schema is walked once and not once per `anyOf`. */
@@ -297,21 +786,21 @@ class Differ {
   private equalLoose = new Set<string>();
   private unequalLoose = new Set<string>();
 
-  private pair(a: unknown, b: unknown): string {
-    const id = (v: unknown): number => {
-      const known = this.ids.get(v);
-      if (known !== undefined) return known;
-      this.ids.set(v, this.ids.size);
-      return this.ids.size - 1;
-    };
-    return `${id(a)}:${id(b)}`;
+  /** Something that both revisions have is read by another draft now. */
+  redrafted = false;
+  private drafts(a: Node, b: Node): void {
+    if (a.ctx.draft !== b.ctx.draft && a.ctx.side !== ANY.ctx.side && b.ctx.side !== ANY.ctx.side) this.redrafted = true;
+  }
+
+  private pair(a: Node, b: Node): string {
+    return `${placeOf(a)}:${placeOf(b)}`;
   }
 
   /** Pointers in the result are relative to this place. Recursion through `$ref` ends at a pair already being compared. */
   diff(old: Node, now: Node): Found[] {
     const o = old.ctx.side.enter(old.v, old.ctx);
     const n = now.ctx.side.enter(now.v, now.ctx);
-    const key = this.pair(o.v, n.v);
+    const key = this.pair(o, n);
     const known = this.cache.get(key);
     if (known) return known;
     if (this.active.has(key)) return [];
@@ -335,15 +824,15 @@ class Differ {
     }
     if (a.kind === 'split' || b.kind === 'split') {
       if (this.equals(o, n)) return [];
-      if (a.kind === 'split' && b.kind === 'split') return this.declaredElsewhere(o, [...this.diff(a.target, b.target), ...this.diff(a.siblings, b.siblings)]);
+      if (a.kind === 'split' && b.kind === 'split') return [...this.diff(a.target, b.target), ...this.diff(a.siblings, b.siblings)];
       return [{ rule: 'JS900', pointer: '', message: 'Keywords next to a $ref overlap with the schema it points to, so the change cannot be judged.' }];
     }
     if (a.kind === 'unresolved' || b.kind === 'unresolved') {
       if (a.kind === 'unresolved' && b.kind === 'unresolved') {
-        const out = this.keywords(a.kw, b.kw);
+        const out = this.keywords(a.kw, b.kw, false, sites(o));
         if (a.ref !== b.ref) out.unshift({ rule: 'JS901', pointer: '/$ref', message: `$ref changed from ${show(a.ref)} to ${show(b.ref)}; neither can be resolved inside the repository.` });
         else if (a.stamp !== b.stamp) out.unshift({ rule: 'JS901', pointer: '/$ref', message: `$ref ${show(a.ref)} points to something in the repository that changed. The tool cannot use it: it cannot be read, its name differs in upper and lower case, or several files have this $id.` });
-        return this.declaredElsewhere(o, out);
+        return out;
       }
       const [ref, which] = a.kind === 'unresolved' ? [a.ref, 'old'] : [(b as { ref: string }).ref, 'new'];
       return [{ rule: 'JS901', pointer: '/$ref', message: `$ref ${show(ref)} cannot be resolved inside the repository in the ${which} revision, so the two cannot be compared.` }];
@@ -354,31 +843,15 @@ class Differ {
         ? [{ rule: 'JS005', pointer: '', message: 'The schema is now `false`: no value is allowed here.' }]
         : [{ rule: 'JS006', pointer: '', message: 'The schema was `false` (no value allowed) and now allows values.' }];
     }
-    const out = this.keywords(a.kw, b.kw);
+    const out = this.keywords(a.kw, b.kw, standsAlone(o), sites(o));
     if (!this.equals({ v: a.ignored ?? {}, ctx: a.ctx }, { v: b.ignored ?? {}, ctx: b.ctx })) {
       out.push({ rule: 'JS900', pointer: '', message: 'Keywords next to a $ref changed. Draft 7 says to ignore them, but some validators apply them.' });
-    }
-    return this.declaredElsewhere(o, out);
-  }
-
-  /**
-   * An added optional property is safe because data rarely carries undeclared names. When another schema that judges
-   * the same object (a parent, an allOf branch, a $ref next to it) already declares the name, that reason is gone.
-   */
-  private declaredElsewhere(old: Node, found: Found[]): Found[] {
-    const added = found.filter((f) => (f.inner ?? f.rule) === 'JS002');
-    if (added.length === 0) return found;
-    if (closure([old]).length < 2) return found;
-    const out = [...found];
-    for (const f of added) {
-      if (found.some((x) => x.pointer === f.pointer && classOf(x) === 'unknown') || !isDeclared(old, f.pointer)) continue;
-      out.push({ rule: 'JS900', pointer: f.pointer, message: 'The added property is already declared by another part of the schema that applies to the same object, so data that was valid may now be rejected.' });
     }
     return out;
   }
 
-  /** anyOf, oneOf and allOf: JS019, JS020, or else JS900. */
-  private combinator(k: string, x: Node | undefined, y: Node | undefined): Found[] | undefined {
+  /** anyOf, oneOf and allOf: JS019, JS020, or else JS900. A string is what stands in the way in the one branch that changed. */
+  private combinator(k: string, x: Node | undefined, y: Node | undefined): Found[] | string | undefined {
     if (!x || !y || !Array.isArray(x.v) || !Array.isArray(y.v) || x.v.length === 0) return undefined;
     const branches = (n: Node): Node[] => (n.v as unknown[]).map((v) => ({ v, ctx: n.ctx }));
     const [a, b] = [branches(x), branches(y)];
@@ -400,7 +873,8 @@ class Differ {
     // In oneOf a branch that accepts more can make a value match twice, so nothing but annotations may differ.
     if (k === 'oneOf' && !this.equals(was, now, undefined, true)) return undefined;
     const found = this.diff(was, now);
-    if (found.some((f) => classOf(f) === 'breaking' || classOf(f) === 'unknown' || (k === 'oneOf' && (f.inner ?? f.rule) !== 'JS017'))) return undefined;
+    const blocks = found.find((f) => classOf(f) === 'breaking' || classOf(f) === 'unknown' || (k === 'oneOf' && (f.inner ?? f.rule) !== 'JS017'));
+    if (blocks) return `Branch ${i}: ${blocks.message}`;
     return found.map((f) => ({ ...f, rule: 'JS020', inner: f.inner ?? f.rule, cls: classOf(f), pointer: `/${i}${f.pointer}` }));
   }
 
@@ -408,7 +882,7 @@ class Differ {
   private moves(a: Keywords, b: Keywords, add: (rule: string, pointer: string, message: string) => void): [Keywords, Keywords] {
     const changed = COMBINATORS.filter((k) => (a.has(k) || b.has(k)) && !(a.has(k) && b.has(k) && this.equals(a.get(k) as Node, b.get(k) as Node, k)));
     if (changed.length === 0) return [new Map(a), new Map(b)];
-    const inside = (m: Keywords): Keywords[] => closure(changed.flatMap((k) => { const n = m.get(k); return n && Array.isArray(n.v) ? (n.v as unknown[]).map((v) => ({ v, ctx: n.ctx })) : []; })).map((e) => e.kw);
+    const inside = (m: Keywords): Keywords[] => closure(changed.flatMap((k) => { const n = m.get(k); return n && Array.isArray(n.v) ? (n.v as unknown[]).map((v) => ({ v, ctx: n.ctx })) : []; }));
     const [ia, ib] = [inside(a), inside(b)];
     const [na, nb] = [new Map(a), new Map(b)];
     /** Gone from one place while more branches have it in the other. */
@@ -453,13 +927,15 @@ class Differ {
     return [na, nb];
   }
 
-  private keywords(allA: Keywords, allB: Keywords): Found[] {
+  /** `alone`: see standsAlone, for the old schema. `where`: see sites, for the old schema. */
+  private keywords(allA: Keywords, allB: Keywords, alone: boolean, where: unknown[]): Found[] {
     const out: Found[] = [];
     const add = (rule: string, pointer: string, message: string): void => void out.push({ rule, pointer, message });
     const nest = (at: string, found: Found[]): void => {
       for (const f of found) out.push({ ...f, pointer: at + f.pointer });
     };
     const val = (m: Keywords, k: string): unknown => m.get(k)?.v;
+    for (const [k, x] of allA) if (allB.has(k)) this.drafts(x, allB.get(k) as Node);
     const [a, b] = this.moves(allA, allB, add);
     // One revision says const and the other enum: a const is an enum with one value.
     const form = (m: Keywords): string => `${m.has('const')} ${m.has('enum')}`;
@@ -476,12 +952,14 @@ class Differ {
       const sides = [...a.values(), ...b.values()].map((n) => n.ctx.side);
       if (sides.some((x) => x.unevaluated)) add('JS900', at, `${what} was removed. The schema also uses unevaluatedProperties or unevaluatedItems, which may now reject what it covered.`);
     };
-    const odd = (k: string): void => {
+    const odd = (k: string, detail?: string): void => {
       const [x, y] = [a.get(k), b.get(k)];
       if (!x && !y) return;
       if (x && y && this.equals(x, y, k)) return;
-      add('JS900', ptr(k), `${show(k)} was ${!x ? 'added' : !y ? 'removed' : 'changed'}. The tool does not analyse this, so it cannot say whether the change breaks anything.`);
+      add('JS900', ptr(k), `${show(k)} was ${!x ? 'added' : !y ? 'removed' : 'changed'}. ${detail ? `The tool cannot say whether this breaks anything. ${detail}` : 'The tool does not analyse this, so it cannot say whether the change breaks anything.'}`);
     };
+    /** Keywords that were compared to the end: when nothing is reported about one, it means the same in both. */
+    const settled = new Set<string>();
     const done = new Set<string>();
     const take = (...ks: string[]): void => ks.forEach((k) => done.add(k));
 
@@ -497,6 +975,7 @@ class Differ {
       const to = b.has('type') ? show(val(b, 'type')) : 'any type';
       if (lost.length > 0) add('JS005', '/type', `Allowed type went from ${from} to ${to}; no longer allowed: ${lost.join(', ')}.`);
       else if (gained.length > 0) add('JS006', '/type', `Allowed type went from ${from} to ${to}; newly allowed: ${gained.join(', ')}.`);
+      settled.add('type');
     }
 
     // enum, const
@@ -512,6 +991,7 @@ class Differ {
       const gained = eb.filter((x) => !sa.has(canon(x)));
       if (lost.length > 0) add('JS007', '/enum', `enum no longer allows ${showList(lost)}.`);
       if (gained.length > 0) add('JS008', '/enum', `enum now also allows ${showList(gained)}.`);
+      settled.add('enum');
     }
     if (a.has('const') && !b.has('const')) add('JS008', '/const', `const ${show(val(a, 'const'))} was removed.`);
     else if (!a.has('const') && b.has('const')) add('JS007', '/const', `const ${show(val(b, 'const'))} was added.`);
@@ -526,13 +1006,17 @@ class Differ {
       if (!deepEqual(val(a, ex), val(b, ex)) || !deepEqual(val(a, limit), val(b, limit))) {
         add('JS903', ptr(ex), `${ex} is written as a boolean (draft 4) and it or ${limit} changed.`);
       }
+      settled.add(limit);
     }
     for (const k of [...LOWER, ...UPPER]) {
       if (done.has(k)) continue;
       take(k);
       const zero = ZERO_DEFAULT.has(k) ? 0 : undefined;
       const [x, y] = [val(a, k) ?? zero, val(b, k) ?? zero];
-      if (x === y) continue;
+      if (x === y) {
+        settled.add(k);
+        continue;
+      }
       if ((x !== undefined && typeof x !== 'number') || (y !== undefined && typeof y !== 'number')) odd(k);
       else if (x === undefined || !a.has(k)) add('JS009', ptr(k), `${k} ${show(y)} was added.`);
       else if (y === undefined || !b.has(k)) add('JS010', ptr(k), `${k} ${show(x)} was removed.`);
@@ -544,7 +1028,8 @@ class Differ {
     take('uniqueItems');
     const [ua, ub] = [val(a, 'uniqueItems') ?? false, val(b, 'uniqueItems') ?? false];
     if (typeof ua !== 'boolean' || typeof ub !== 'boolean') odd('uniqueItems');
-    else if (ua !== ub) add(ub ? 'JS009' : 'JS010', '/uniqueItems', `uniqueItems was turned ${ub ? 'on' : 'off'}.`);
+    else if (ua === ub) settled.add('uniqueItems');
+    else add(ub ? 'JS009' : 'JS010', '/uniqueItems', `uniqueItems was turned ${ub ? 'on' : 'off'}.`);
 
     // pattern, multipleOf, format
     for (const k of ['pattern', 'multipleOf']) {
@@ -567,20 +1052,27 @@ class Differ {
     else {
       for (const name of rb) if (!ra.has(name)) add('JS003', '/required', `${show(name)} is now required.`);
       for (const name of ra) if (!rb.has(name)) add('JS004', '/required', `${show(name)} is no longer required.`);
+      settled.add('required');
     }
 
     // additionalProperties
     take('additionalProperties');
-    const pa = openness(a.get('additionalProperties'));
+    // Without additionalProperties, unevaluatedProperties judges the names nothing else covers.
+    const rest = a.get('additionalProperties') ?? (alone ? a.get('unevaluatedProperties') : undefined);
+    const covered = openness(rest);
+    const takesOver = b.has('additionalProperties') && !a.has('additionalProperties') && openness(a.get('unevaluatedProperties')) !== 'open';
+    const before = takesOver ? rest : a.get('additionalProperties');
+    const pa = openness(before);
     const pb = openness(b.get('additionalProperties'));
-    if (pa === 'bad' || pb === 'bad') odd('additionalProperties');
+    if (pa === 'bad' || pb === 'bad' || (takesOver && !alone)) odd('additionalProperties');
     else if (pa !== pb) {
       const tighter = pb === 'closed' || pa === 'open';
       const says = { open: 'any extra property', schema: 'extra properties that match a schema', closed: 'no extra properties' };
       add(tighter ? 'JS014' : 'JS015', '/additionalProperties', `additionalProperties went from allowing ${says[pa]} to allowing ${says[pb]}.`);
     } else if (pa !== 'closed') {
-      nest('/additionalProperties', this.diff(a.get('additionalProperties') ?? ANY, b.get('additionalProperties') ?? ANY));
-    }
+      nest('/additionalProperties', this.diff(before ?? ANY, b.get('additionalProperties') ?? ANY));
+      settled.add('additionalProperties');
+    } else settled.add('additionalProperties');
 
     if (a.has('additionalProperties') && !b.has('additionalProperties') && pa !== 'closed') uncovered('/additionalProperties', 'additionalProperties');
 
@@ -603,9 +1095,10 @@ class Differ {
       for (const pattern of Object.keys(later)) {
         if (patterns.some(([p]) => p === pattern)) continue;
         const declared = isObj(val(a, 'properties')) ? Object.keys(val(a, 'properties') as Obj) : [];
-        const fresh = pa === 'closed' && declared.every((name) => matches(pattern, name) === false) && patterns.every(([p]) => disjoint(p, pattern));
+        const fresh = covered === 'closed' && declared.every((name) => matches(pattern, name) === false) && patterns.every(([p]) => disjoint(p, pattern));
         out.push({ rule: 'JS018', cls: fresh ? 'warning' : 'breaking', pointer: ptr('patternProperties', pattern), message: `Pattern ${show(pattern)} was added to patternProperties; ${fresh ? 'names that match it were not allowed before' : 'names that match it are now constrained'}.` });
       }
+      settled.add('patternProperties');
     }
 
     // properties
@@ -624,50 +1117,88 @@ class Differ {
         if (Object.hasOwn(ma, name)) continue;
         const at = ptr('properties', name);
         const node: Node = { v: mb[name], ctx: (ob as Node).ctx };
-        // Extra properties had a schema of their own, or the name already had to be present: the value was judged before.
-        const covering = patterns.filter(([p]) => matches(p, name) !== false);
-        const serious = covering.map(([, was]) => this.diff(was, node).filter((f) => classOf(f) === 'breaking' || classOf(f) === 'unknown'));
-        if (covering.some(([p]) => matches(p, name) === undefined)) {
-          if (serious.some((f) => f.length > 0)) add('JS900', at, `Property ${show(name)} was added, and the tool cannot tell whether a pattern in patternProperties already covered it.`);
-        } else if (serious.length > 0 && serious.every((f) => f.length > 0)) nest(at, serious[0] as Found[]);
-        const before = covering.length > 0 ? undefined : pa === 'schema' ? a.get('additionalProperties') : pa === 'open' && ra?.has(name) ? ANY : undefined;
-        if (before) nest(at, this.diff(before, node));
-        else if (covering.length === 0 && pa !== 'closed' && expand(node.ctx.side.enter(node.v, node.ctx)).kind === 'false') {
+        // What the value under this name had to satisfy before: the patterns that match it, or else the schema for the names nothing covers.
+        const known = patterns.filter(([p]) => matches(p, name) === true).map(([, was]) => was);
+        const unsure = patterns.find(([p]) => matches(p, name) === undefined);
+        if (unsure) {
+          add('JS900', at, `Property ${show(name)} was added. The tool does not run the pattern ${show(unsure[0])} in patternProperties, so it cannot tell whether that covered the property before.`);
+          continue;
+        }
+        const was = known.length > 0 ? known : covered === 'schema' || covered === 'bad' ? [rest as Node] : covered === 'open' && ra?.has(name) ? [ANY] : [];
+        const compared = was.map((w) => this.diff(w, node));
+        const fits = compared.find((found) => found.every(wider));
+        if (compared.length > 0 && !fits) {
+          const judge = known.length > 0 ? 'A pattern in patternProperties' : covered === 'open' ? 'required' : `${a.has('additionalProperties') ? 'additionalProperties' : 'unevaluatedProperties'}`;
+          const least = compared.find((found) => !found.some((f) => classOf(f) === 'breaking' || classOf(f) === 'unknown')) ?? (compared[0] as Found[]);
+          nest(at, least.map((f) => ({ ...f, message: `Property ${show(name)} was added. ${judge} already said something about it. Compared with that: ${f.message}` })));
+          continue;
+        }
+        if (fits && known.length === 0) nest(at, fits);
+        if (was.length === 0 && covered !== 'closed' && expand(node.ctx.side.enter(node.v, node.ctx)).kind === 'false') {
           add('JS005', at, `Property ${show(name)} was added as \`false\`: it may no longer be sent.`);
           continue;
         }
-        if (!rb?.has(name)) add('JS002', at, `Optional property ${show(name)} was added.`);
+        if (rb?.has(name) && !ra?.has(name)) continue; // JS003 says it
+        const answers = where.map((site) => this.prover.added(site, name, was.length > 0 ? 'included' : covered === 'closed' ? 'closed' : 'open'));
+        const no = answers.find((x) => 'why' in x);
+        const [yes] = answers;
+        if (no && 'why' in no) add('JS900', at, `Property ${show(name)} was added. ${no.why}. Data that was valid may now be rejected.`);
+        else if (yes && 'proof' in yes) {
+          if (!rb?.has(name)) out.push({ rule: 'JS002', pointer: at, message: `Optional property ${show(name)} was added.`, proof: fits?.some((f) => f.proof === 'convention') ? 'convention' : yes.proof });
+        } else add('JS900', at, `Property ${show(name)} was added, and the tool has no proof that this is safe.`);
       }
+      settled.add('properties');
     }
 
     // items
     take('items');
     const [ia, ib] = [a.get('items'), b.get('items')];
     if (Array.isArray(ia?.v) || Array.isArray(ib?.v)) odd('items');
-    else if (ia || ib) {
+    else if (!ia && ib && openness(a.get('unevaluatedItems')) !== 'open') {
+      // unevaluatedItems judged these items before, except those that contains matched in 2020-12.
+      if (alone && !a.has('contains')) {
+        nest('/items', this.diff(a.get('unevaluatedItems') as Node, ib));
+        settled.add('items');
+      } else odd('items');
+    } else if (ia || ib) {
       nest('/items', this.diff(ia ?? ANY, ib ?? ANY));
       if (!ib) uncovered('/items', 'items');
+      settled.add('items');
     }
 
     for (const k of COMBINATORS) {
       take(k);
       const found = this.combinator(k, a.get(k), b.get(k));
-      if (found) nest(ptr(k), found);
-      else odd(k);
+      if (Array.isArray(found)) {
+        nest(ptr(k), found);
+        settled.add(k);
+      } else odd(k, found);
     }
 
     for (const k of new Set([...a.keys(), ...b.keys()])) {
       if (!isAnnotation(k)) continue;
       take(k);
-      if (a.has(k) !== b.has(k) || !deepEqual(val(a, k), val(b, k))) add('JS017', ptr(k), `${k} was ${!a.has(k) ? 'added' : !b.has(k) ? 'removed' : 'changed'}.`);
+      if (a.has(k) !== b.has(k) || !deepEqual(val(a, k), val(b, k))) out.push({ rule: 'JS017', pointer: ptr(k), message: `${k} was ${!a.has(k) ? 'added' : !b.has(k) ? 'removed' : 'changed'}.`, proof: 'annotation' });
     }
-    for (const k of new Set([...a.keys(), ...b.keys()])) if (!done.has(k)) odd(k);
+    for (const k of new Set([...a.keys(), ...b.keys()])) if (!done.has(k) && !(DYNAMIC.includes(k) && val(a, k) === val(b, k))) odd(k);
     for (const k of DYNAMIC) {
       const [x, y] = [a.get(k), b.get(k)];
-      if (!x || !y || x.v !== y.v || !leaves(x.v)) continue;
+      if (!x || !y || x.v !== y.v) continue;
+      // Back to the whole schema, which is compared where it stands. Here, what accepts more there accepts more too.
+      if (x.v === '#' && [x, y].every((n) => n.ctx.root === n.ctx.side.rootDoc.root.v)) {
+        settled.add(k);
+        continue;
+      }
       // Compared like a $ref to the same target, which may be a file that changed.
       const asRef = (n: Node): Node => ({ v: { $ref: n.v }, ctx: n.ctx });
-      if (!this.equals(asRef(x), asRef(y))) add('JS900', ptr(k), `What ${k} ${show(x.v)} points to changed.`);
+      if (this.equals(asRef(x), asRef(y), undefined, true)) settled.add(k);
+      else add('JS900', ptr(k), `What ${k} ${show(x.v)} points to changed.`);
+    }
+    // Silence says "no change", so it needs a reason too.
+    for (const k of new Set([...a.keys(), ...b.keys()])) {
+      const [x, y] = [a.get(k), b.get(k)];
+      if (settled.has(k) || (x && y && this.equals(x, y, k)) || out.some((f) => f.pointer === ptr(k) || f.pointer.startsWith(`${ptr(k)}/`))) continue;
+      add('JS900', ptr(k), `${show(k)} changed, and the tool has no proof that it means the same.`);
     }
     return out;
   }
@@ -695,7 +1226,7 @@ class Differ {
         current = next.parent;
         continue;
       }
-      const key = this.pair(a.v, b.v);
+      const key = this.pair(a, b);
       if (equal.has(key) || parents.has(key)) continue;
       parents.set(key, next.parent);
       current = key;
@@ -707,8 +1238,11 @@ class Differ {
     return ok;
   }
 
+  private allSame: boolean | undefined;
+
   /** Compares one level and leaves the subschemas for `later`. */
   private sameNode(a: Node, b: Node, later: Later, loose: boolean): boolean {
+    this.drafts(a, b);
     const [ra, rb] = [own(a.v, '$ref'), own(b.v, '$ref')];
     if (typeof ra === 'string' || typeof rb === 'string') {
       if (typeof ra !== 'string' || typeof rb !== 'string') return false;
@@ -724,7 +1258,11 @@ class Differ {
 
   private sameKeyword(k: string, x: Node, y: Node, later: Later): boolean {
     const [a, b] = [x.v, y.v];
-    if (DYNAMIC.includes(k) && a === b && leaves(a)) return later({ v: { $ref: a }, ctx: x.ctx }, { v: { $ref: b }, ctx: y.ctx });
+    if (DYNAMIC.includes(k) && a === b && typeof a === 'string') {
+      // It can lead to any schema with that anchor, so inside a keyword that is not analysed all files count.
+      if (!(this.allSame ??= sameFiles(x.ctx.side, y.ctx.side))) return false;
+      return later({ v: { $ref: a }, ctx: x.ctx }, { v: { $ref: b }, ctx: y.ctx });
+    }
     if (['enum', 'required', 'type'].includes(k) && Array.isArray(a) && Array.isArray(b)) return deepEqual([...new Set(a.map(canon))].sort(), [...new Set(b.map(canon))].sort());
     const sub = (p: unknown, q: unknown): boolean => later({ v: p, ctx: x.ctx }, { v: q, ctx: y.ctx });
     if (SCHEMA_MAPS.has(k) && isObj(a) && isObj(b)) {
@@ -733,7 +1271,11 @@ class Differ {
     }
     if (SCHEMA_LISTS.has(k) && Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((v, i) => sub(v, b[i]));
     if (SCHEMA_VALUES.has(k) && !Array.isArray(a) && !Array.isArray(b)) return sub(a, b);
-    return deepEqual(a, b);
+    if (!deepEqual(a, b)) return false;
+    // The text is the same, and what a $ref in it leads to may not be.
+    if (!isOpaque(k)) return true;
+    const [p, q] = [refsIn(x), refsIn(y)];
+    return p.length === q.length && p.every((n, i) => later(n, q[i] as Node));
   }
 }
 
@@ -748,11 +1290,12 @@ const besidesRef = (o: Obj, loose: boolean): string[] => Object.keys(o).filter((
 
 /** The schema behind a `$ref` that stands alone. Undefined when such `$ref`s only lead back to each other: that means nothing. */
 function follow(node: Node, loose: boolean): Node | undefined {
-  const seen = new Set<unknown>();
+  const seen = new Set<string>();
   let n = node.ctx.side.enter(node.v, node.ctx);
   while (isObj(n.v) && typeof n.v.$ref === 'string' && besidesRef(n.v, loose).length === 0) {
-    if (seen.has(n.v)) return undefined;
-    seen.add(n.v);
+    const at = placeOf(n);
+    if (seen.has(at)) return undefined;
+    seen.add(at);
     const target = n.ctx.side.resolve(n.v.$ref, n.ctx);
     if (!target) break;
     n = target;
@@ -792,50 +1335,19 @@ function openness(node: Node | undefined): 'open' | 'schema' | 'closed' | 'bad' 
   return 'schema';
 }
 
-/** Does a property name match a pattern? Undefined when that cannot be said, or not without the risk of a very slow match. */
-function matches(pattern: string, name: string): boolean | undefined {
-  const unbounded = pattern.match(/[*+]|\{\d*,\d*\}/g)?.length ?? 0;
-  if (name.length > 200 || pattern.length > 500 || unbounded > 3 || /\)[*+{]|\\[1-9k]/.test(pattern)) return undefined;
-  try {
-    return new RegExp(pattern, 'u').test(name);
-  } catch {
-    return undefined;
-  }
-}
-
-/** The text every match of a pattern begins with, as far as that is plain to see. */
-function literalPrefix(pattern: string): string {
-  if (!pattern.startsWith('^') || pattern.includes('|')) return '';
-  let out = '';
-  for (let i = 1; i < pattern.length; i++) {
-    let c = pattern[i] as string;
-    if (c === '\\' && /[^a-z0-9]/i.test(pattern[i + 1] ?? 'a')) c = pattern[++i] as string;
-    else if (!/[\w\-/:@ ]/.test(c)) break;
-    if (/[*?{]/.test(pattern[i + 1] ?? '')) break;
-    out += c;
-  }
-  return out;
-}
-
-/** True only when no name can match both. */
-function disjoint(p: string, q: string): boolean {
-  const [a, b] = [literalPrefix(p), literalPrefix(q)];
-  return a !== '' && b !== '' && !a.startsWith(b) && !b.startsWith(a);
-}
-
-/** The given schemas and all others that judge the same value with them. */
-function closure(nodes: Node[], skip: Set<unknown> = new Set()): { raw: unknown; kw: Keywords }[] {
-  const out: { raw: unknown; kw: Keywords }[] = [];
-  const seen = new Set<unknown>();
+/** The keywords of the given schemas and of all others that judge the same value with them. */
+function closure(nodes: Node[]): Keywords[] {
+  const out: Keywords[] = [];
+  const seen = new Set<string>();
   const stack = [...nodes];
   while (stack.length > 0) {
     const n = stack.pop() as Node;
-    if (!isObj(n.v) || seen.has(n.v) || skip.has(n.v)) continue;
-    seen.add(n.v);
+    if (!isObj(n.v) || seen.has(placeOf(n))) continue;
+    seen.add(placeOf(n));
     const e = expand(n.ctx.side.enter(n.v, n.ctx));
     if (e.kind === 'split') stack.push(e.target, e.siblings);
     if (e.kind !== 'schema' && e.kind !== 'unresolved') continue;
-    out.push({ raw: n.v, kw: e.kw });
+    out.push(e.kw);
     for (const k of IN_PLACE) {
       const sub = e.kw.get(k);
       if (!sub) continue;
@@ -846,78 +1358,39 @@ function closure(nodes: Node[], skip: Set<unknown> = new Set()): { raw: unknown;
   return out;
 }
 
-/** Is the property at this pointer, which the schema at the pointer itself did not have, declared by another schema for the same object? */
-function isDeclared(root: Node, pointer: string): boolean {
-  const path = pointer.slice(1).split('/').map((p) => p.replaceAll('~1', '/').replaceAll('~0', '~'));
-  const name = path.pop() as string;
-  path.pop();
-  const keywordsOf = (n: Node | undefined): Keywords | undefined => {
-    const e = n && expand(n.ctx.side.enter(n.v, n.ctx));
-    return e && (e.kind === 'schema' || e.kind === 'unresolved') ? e.kw : undefined;
-  };
-  const child = (kw: Keywords | undefined, k: string, key?: string | number): Node | undefined => {
-    const n = kw?.get(k);
-    if (!n) return undefined;
-    const v = key === undefined ? n.v : Array.isArray(n.v) ? (n.v as unknown[])[Number(key)] : own(n.v, String(key));
-    return v === undefined ? undefined : { v, ctx: n.ctx };
-  };
-  const each = (kw: Keywords, k: string): Node[] => {
-    const n = kw.get(k);
-    if (!n) return [];
-    return (Array.isArray(n.v) ? (n.v as unknown[]) : isObj(n.v) ? Object.values(n.v) : []).map((v) => ({ v, ctx: n.ctx }));
-  };
-  let self: Node | undefined = root;
-  let pool: Node[] = [root];
-  const skip = new Set<unknown>();
-  while (path.length > 0) {
-    const k = path.shift() as string;
-    const at = keywordsOf(self);
-    if (COMBINATORS.includes(k)) {
-      const i = Number(path.shift());
-      // A value that only the changed branch accepts does not meet the declarations of its alternatives.
-      if (at && k !== 'allOf') each(at, k).forEach((n, j) => j !== i && isObj(n.v) && skip.add(n.v));
-      self = child(at, k, i);
-      continue;
+/** Every definition of a file, at any depth. */
+function definitions(root: Node): { node: Node; path: string[] }[] {
+  const out: { node: Node; path: string[] }[] = [];
+  const stack: { node: Node; path: string[] }[] = [{ node: root, path: [] }];
+  while (stack.length > 0) {
+    const { node, path } = stack.pop() as (typeof stack)[number];
+    for (const [sub, keys] of located(node.v, true)) {
+      const next = { node: node.ctx.side.enter(sub, node.ctx), path: [...path, ...keys] };
+      if (DEFS.includes(keys[0] as string)) out.push(next);
+      if (isObj(sub)) stack.push(next);
     }
-    const key = k === 'properties' || k === 'patternProperties' ? (path.shift() as string) : undefined;
-    const next: Node[] = [];
-    for (const { raw, kw } of closure(pool, skip)) {
-      if (raw === self?.v) continue;
-      if (k === 'items') next.push(...['items', 'additionalItems', 'unevaluatedItems', 'contains'].map((x) => child(kw, x)).filter((n) => n !== undefined), ...each(kw, 'prefixItems'), ...(Array.isArray(kw.get('items')?.v) ? each(kw, 'items') : []));
-      else {
-        const extra = ['additionalProperties', 'unevaluatedProperties'].map((x) => child(kw, x)).filter((n) => n !== undefined);
-        if (k === 'properties') {
-          const same = child(kw, 'properties', key);
-          const patterns = kw.get('patternProperties');
-          if (same) next.push(same);
-          if (patterns && isObj(patterns.v)) for (const [p, v] of Object.entries(patterns.v)) if (matches(p, key as string) !== false) next.push({ v, ctx: patterns.ctx });
-          if (!same) next.push(...extra);
-        } else next.push(...each(kw, 'properties'), ...each(kw, 'patternProperties'), ...extra);
-      }
-    }
-    self = child(at, k, key) ?? (k === 'properties' ? child(at, 'additionalProperties') : undefined);
-    pool = self ? [...next, self] : next;
   }
-  // A closed schema did not allow the name before, so declaring it only allows more.
-  const here = keywordsOf(self);
-  if (here && openness(here.get('additionalProperties')) === 'closed') return false;
-  return closure(pool, skip).some(({ raw, kw }) => {
-    if (raw === self?.v) return false;
-    if (child(kw, 'properties', name)) return true;
-    const patterns = kw.get('patternProperties');
-    if (patterns && isObj(patterns.v) && Object.entries(patterns.v).some(([p, v]) => matches(p, name) !== false && openness({ v, ctx: patterns.ctx }) !== 'open')) return true;
-    return ['additionalProperties', 'unevaluatedProperties'].some((k) => ['schema', 'bad'].includes(openness(kw.get(k))));
-  });
+  return out;
 }
 
-/** Every schema object that validation can reach from the root, following `$ref`. */
-function reached(root: Node): Set<unknown> {
-  const seen = new Set<unknown>();
+function locate(root: Node, path: string[]): Node | undefined {
+  let at: Node = root;
+  for (const k of path) {
+    const v: unknown = Array.isArray(at.v) ? (at.v as unknown[])[Number(k)] : own(at.v, k);
+    if (v === undefined) return undefined;
+    at = at.ctx.side.enter(v, at.ctx);
+  }
+  return at;
+}
+
+/** Every place that validation can reach from the root, following `$ref`. */
+function reached(root: Node): Set<string> {
+  const seen = new Set<string>();
   const stack: Node[] = [root];
   while (stack.length > 0) {
     const n = stack.pop() as Node;
-    if (!isObj(n.v) || seen.has(n.v)) continue;
-    seen.add(n.v);
+    if (!isObj(n.v) || seen.has(placeOf(n))) continue;
+    seen.add(placeOf(n));
     const target = typeof n.v.$ref === 'string' ? n.ctx.side.resolve(n.v.$ref, n.ctx) : undefined;
     if (target) stack.push(target);
     for (const sub of subschemas(n.v, false)) stack.push(n.ctx.side.enter(sub, n.ctx));
@@ -952,11 +1425,33 @@ export interface SchemaDiffOptions {
   label?: string;
 }
 
-/** Every URL a document is known by. */
-export function idsOf(schema: unknown, file: string): string[] {
-  const ids = [...new Side(schema, file, {}).rootDoc.ids.keys()].filter((id) => id !== `repo:///${file.split('/').map(encodeURIComponent).join('/')}`);
+/** For a schema of which the tool may not know everything that judges a value, with the reason. */
+function onlyWhatBreaks(found: Found[], why: string, same: boolean): Found[] {
+  if (found.length === 0 && !same) return [{ rule: 'JS900', pointer: '', message: `The schema changed, or a file that it refers to. ${why}` }];
+  return found.map((f) => (['safe', 'warning'].includes(classOf(f)) ? { rule: 'JS900', pointer: f.pointer, message: `${f.message} ${why}` } : f));
+}
+
+const slashed = (doc: Doc): boolean => (doc.slashed ??= [...doc.ids.values()].some((n) => String(own(n.v, '$id') ?? '').startsWith('/')));
+
+/**
+ * Every URL a document is known by. `hidden`: those of schemas in it that the tool does not find there by name. `top`:
+ * the relative URL that the whole file is named by, as it is written. Some validators take that for its name wherever it is.
+ */
+export function idsOf(schema: unknown, file: string): { ids: string[]; hidden: string[]; top: string[]; whole: string[]; crowded: boolean } {
+  const side = new Side(schema, file, {});
+  const top = [own(schema, '$id'), own(schema, 'id')].filter((id) => typeof id === 'string' && !isUrl(id) && split(id)[0] !== '') as string[];
+  // Without a relative one at the top, the names start from the path of the file for every reader.
+  const from = top.length > 0 ? new Side(schema, '', {}) : side;
+  const ids = [...side.rootDoc.ids.keys()].filter((id) => id !== fileUrl(file));
   const legacy = own(schema, 'id');
-  return typeof legacy === 'string' && isUrl(legacy) ? [...ids, resolveUri(legacy, 'repo:///')] : ids;
+  const known = typeof legacy === 'string' && isUrl(legacy) ? readings(addressOf(legacy)) : [];
+  return {
+    ids: known.length === 1 ? [...ids, ...known] : ids,
+    hidden: [...side.hiddenNames(), ...known],
+    top,
+    whole: [...from.rootDoc.ids.keys(), ...from.hiddenNames()].filter((id) => fileOf(id)).map(topOf),
+    crowded: side.crowded || from.crowded,
+  };
 }
 
 export function diffSchemas(oldSchema: unknown, newSchema: unknown, opts: SchemaDiffOptions = {}): Change[] {
@@ -968,35 +1463,29 @@ export function diffSchemas(oldSchema: unknown, newSchema: unknown, opts: Schema
     if (selfContained(oldSchema) && selfContained(newSchema) && deepEqual(oldSchema, newSchema)) return [];
     const old = new Side(oldSchema, opts.oldFile ?? file, opts.old ?? {}).rootDoc.root;
     const now = new Side(newSchema, file, opts.now ?? {}).rootDoc.root;
-    const unevaluated = (): boolean => old.ctx.side.unevaluated || now.ctx.side.unevaluated;
-    const before = unevaluated();
-    let differ = new Differ();
-    let found = [...differ.diff(old, now)];
-    if (unevaluated() !== before) {
-      // A file read on the way uses unevaluated*, which matters for what was compared before it was read.
-      differ = new Differ();
-      found = [...differ.diff(old, now)];
-    }
-
+    for (const { ctx } of [old, now]) ctx.side.explore();
     // Definitions nothing in this file uses may still be used from outside it.
     const used = reached(old);
-    for (const container of DEFS) {
-      const defs = own(old.v, container);
-      if (!isObj(defs)) continue;
-      for (const [name, def] of Object.entries(defs)) {
-        if (used.has(def)) continue;
-        const at = ptr(container, name);
-        const next = own(own(now.v, container), name) ?? own(own(now.v, container === '$defs' ? 'definitions' : '$defs'), name);
-        if (next === undefined) {
-          found.push({ rule: 'JS900', pointer: at, message: `Definition ${show(name)} was removed. Nothing in this file uses it, but another file might.` });
-          continue;
-        }
-        const inside = differ.diff({ v: def, ctx: old.ctx }, { v: next, ctx: now.ctx });
-        if (inside.every((f) => classOf(f) === 'safe')) found.push(...inside.map((f) => ({ ...f, pointer: at + f.pointer })));
-        else found.push({ rule: 'JS900', pointer: at, message: `Definition ${show(name)} changed. Nothing in this file uses it, but another file might.` });
+    const unused = definitions(old).filter((d) => !used.has(placeOf(d.node)));
+    const differ = new Differ(new Prover([old, ...unused.map((d) => d.node)], () => old.ctx.side.unevaluated));
+    let found = [...differ.diff(old, now)];
+
+    for (const { node, path } of unused) {
+      const at = ptr(...path);
+      const name = path.at(-1) as string;
+      const next = locate(now, path) ?? locate(now, path.with(-2, path.at(-2) === '$defs' ? 'definitions' : '$defs'));
+      if (next === undefined) {
+        found.push({ rule: 'JS900', pointer: at, message: `Definition ${show(name)} was removed. Nothing in this file uses it, but another file might.` });
+        continue;
       }
+      const inside = differ.diff(node, next);
+      if (inside.every((f) => classOf(f) === 'safe')) found.push(...inside.map((f) => ({ ...f, pointer: at + f.pointer })));
+      else found.push({ rule: 'JS900', pointer: at, message: `Definition ${show(name)} changed. Nothing in this file uses it, but another file might.` });
     }
-    return found.map((f) => ({ ...change(f.rule, label, f.pointer, f.message), class: classOf(f) }));
+    if (differ.redrafted && !found.some((f) => ['breaking', 'unknown'].includes(classOf(f)))) found.push({ rule: 'JS900', pointer: '', message: 'A file is read by another draft than before, and the tool does not know what that changes.' });
+    const doubt = old.ctx.side.doubt ?? now.ctx.side.doubt;
+    if (doubt !== undefined) found = onlyWhatBreaks(found, doubt, sameFiles(old.ctx.side, now.ctx.side) && sameContent(old.ctx.side, now.ctx.side));
+    return found.map((f) => change(f.rule, label, f.pointer, f.message, f.proof, f.cls));
   } catch (e) {
     if (!(e instanceof RangeError)) throw e;
     return [change('JS900', label, '', 'The schema is nested too deeply to compare.')];
